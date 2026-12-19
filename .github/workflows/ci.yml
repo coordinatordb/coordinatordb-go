@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build & Test (Go ${{ matrix.go }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.21', '1.22', '1.23', '1.24']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go ${{ matrix.go }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: true
+
+      - name: Verify formatting and zero dependencies
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+          if grep -Eq '^\s*require\b' go.mod; then
+            echo "go.mod must have zero runtime dependencies"
+            cat go.mod
+            exit 1
+          fi
+          go vet ./...
+
+      - name: Install CoordinatorDB binary for live integration tests
+        run: |
+          set -euo pipefail
+          curl -fsSL https://coordinatordb.com/install | bash
+          chmod +x ./coordinator-db
+          ./coordinator-db --version
+
+      - name: Run unit and live integration tests
+        env:
+          COORDINATORDB_BINARY: ${{ github.workspace }}/coordinator-db
+        run: |
+          set -euo pipefail
+          go test -race -v -count=1 ./...

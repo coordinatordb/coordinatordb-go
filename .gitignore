@@ -1,0 +1,19 @@
+# Binaries and test outputs
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Local CoordinatorDB binaries & data directories
+coordinator-db
+my-db/
+
+# IDE and OS files
+.idea/
+.vscode/
+.DS_Store
