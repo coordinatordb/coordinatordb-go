@@ -51,20 +51,24 @@ type retryTransport struct {
 	policy RetryPolicy
 }
 
-func (r *retryTransport) Ping(ctx context.Context) error {
+func (r *retryTransport) Ping(ctx context.Context) (PingResult, error) {
+	var res PingResult
 	var err error
 	for attempt := 0; attempt <= r.policy.MaxRetries; attempt++ {
 		if attempt > 0 {
 			if sleepErr := sleepBackoff(ctx, r.policy, attempt); sleepErr != nil {
-				return sleepErr
+				return PingResult{}, sleepErr
 			}
 		}
-		err = r.inner.Ping(ctx)
-		if err == nil || !isRetryableTransportError(ctx, err) {
-			return err
+		res, err = r.inner.Ping(ctx)
+		if err == nil {
+			return res, nil
+		}
+		if !isRetryableTransportError(ctx, err) {
+			return PingResult{}, err
 		}
 	}
-	return err
+	return PingResult{}, err
 }
 
 func (r *retryTransport) Execute(ctx context.Context, req *ExecuteRequest) (*ExecuteResponse, error) {

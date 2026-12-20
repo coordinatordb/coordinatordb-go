@@ -76,9 +76,11 @@ func main() {
 	}
 	defer client.Close()
 
-	if err := client.Ping(ctx); err != nil {
+	ping, err := client.Ping(ctx)
+	if err != nil {
 		log.Fatal(err)
 	}
+	fmt.Printf("Connected to %s (%s in %v)\n", ping.Endpoint, ping.Message, ping.Latency)
 
 	err = client.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS events (

@@ -148,7 +148,7 @@ def extract_http_status_map(http_rs: pathlib.Path) -> dict[str, int]:
     brace_end = find_balanced_end(src, brace_start, "{", "}")
     body = src[brace_start : brace_end + 1]
     for arm in re.finditer(
-        r"((?:ErrorCode::\w+\s*\|\s*)*ErrorCode::\w+)\s*=>\s*StatusCode::([A-Z_]+)",
+        r"((?:ErrorCode::\w+\s*\|\s*)*ErrorCode::\w+)\s*=>\s*\{?\s*StatusCode::([A-Z_]+)\s*\}?",
         body,
     ):
         status_name = arm.group(2)
@@ -162,7 +162,7 @@ def extract_http_status_map(http_rs: pathlib.Path) -> dict[str, int]:
 
 def extract_error_codes(error_code_rs: pathlib.Path, http_rs: pathlib.Path) -> dict:
     src = error_code_rs.read_text(encoding="utf-8")
-    macro_m = re.search(r"define_error_codes!\s*\{", src)
+    macro_m = re.search(r"^(?:define_)?error_codes!\s*\{", src, re.MULTILINE)
     if macro_m:
         brace_start = macro_m.end() - 1
         brace_end = find_balanced_end(src, brace_start, "{", "}")

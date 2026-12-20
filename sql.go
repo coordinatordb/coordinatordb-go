@@ -744,12 +744,12 @@ func formatSQLLiteral(v any) (string, error) {
 		}
 		return "to_uuid('" + val.String() + "')", nil
 	case Date:
-		return "to_date('" + val.String() + "')", nil
+		return formatDateLiteral(val), nil
 	case *Date:
 		if val == nil {
 			return "NULL", nil
 		}
-		return "to_date('" + val.String() + "')", nil
+		return formatDateLiteral(*val), nil
 	case netip.Addr:
 		if !val.IsValid() {
 			return "NULL", nil
@@ -916,9 +916,10 @@ func formatSQLLiteral(v any) (string, error) {
 	return quoteSQLString(fmt.Sprint(v)), nil
 }
 
-// formatDecimalLiteral emits exact Decimal literals. Short decimals stay plain
-// numeric literals; high-precision decimals (>15 significant digits) use an
-// explicit Decimal128/Decimal256 CAST so the SQL parser never rounds via Float64.
+// formatDecimalLiteral emits exact Decimal literals. Integer decimals up to 15
+// digits stay plain integer literals; any fractional decimal (scale > 0) or
+// integer >15 digits uses an explicit Decimal CAST so CoordinatorDB's SQL parser
+// never rounds fractional values like 19.99 via Float64 (19.989999... -> 19.98).
 func formatDecimalLiteral(s string) string {
 	digits := 0
 	scale := 0
@@ -936,7 +937,7 @@ func formatDecimalLiteral(s string) string {
 			}
 		}
 	}
-	if digits <= 15 {
+	if scale == 0 && digits <= 15 {
 		return s
 	}
 	prec := digits
@@ -977,6 +978,22 @@ func formatBigIntLiteral(n *big.Int) string {
 	return "to_uint256('" + s + "')"
 }
 
+var (
+	dateMinUTC = time.Date(1970, time.January, 1, 0, 0, 0, 0, time.UTC)
+	dateMaxUTC = time.Date(2149, time.June, 6, 0, 0, 0, 0, time.UTC)
+)
+
+// formatDateLiteral encodes calendar dates using to_date() within CoordinatorDB's
+// uint16 Date range (1970-01-01..2149-06-06) and to_date32() outside that range
+// so pre-1970 and post-2149 Date32 values are never silently clamped.
+func formatDateLiteral(d Date) string {
+	t := d.Time()
+	if t.Before(dateMinUTC) || t.After(dateMaxUTC) {
+		return "to_date32('" + d.String() + "')"
+	}
+	return "to_date('" + d.String() + "')"
+}
+
 func formatDateTimePlain(t time.Time) string {
 	utc := t.UTC()
 	base := utc.Format("2006-01-02 15:04:05")
@@ -995,6 +1012,10 @@ func formatTimeLiteral(t time.Time) string {
 	base := utc.Format("2006-01-02 15:04:05")
 	nanos := utc.Nanosecond()
 	if nanos == 0 {
+		unix := utc.Unix()
+		if unix < 0 || unix > math.MaxUint32 {
+			return "CAST('" + base + "' AS DateTime64(0, 'UTC'))"
+		}
 		return "CAST('" + base + "' AS DateTime('UTC'))"
 	}
 	if nanos%1_000 == 0 {

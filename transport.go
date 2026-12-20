@@ -6,6 +6,22 @@ import (
 	"time"
 )
 
+// PingResult reports the outcome of a successful [Client.Ping] or [Transport.Ping] check.
+type PingResult struct {
+	// OK is true when the server responded with HTTP 200 OK.
+	OK bool
+
+	// Message is the trimmed response body returned by the server (typically "Ok.").
+	Message string
+
+	// Latency is the elapsed round-trip duration of the successful ping attempt.
+	Latency time.Duration
+
+	// Endpoint is the base URL of the responding CoordinatorDB endpoint
+	// (e.g. "http://127.0.0.1:24702" or "https://node2:443/prefix").
+	Endpoint string
+}
+
 // Transport is the pluggable low-level wire interface used by [Client].
 //
 // Custom implementations can be supplied via [Options.Transport] or wrapped
@@ -13,8 +29,9 @@ import (
 // [NewHTTPTransport] to add OpenTelemetry tracing, metrics, logging, retries,
 // or alternative wire protocols without breaking user code.
 type Transport interface {
-	// Ping checks server reachability and (when configured) authentication.
-	Ping(ctx context.Context) error
+	// Ping checks server reachability and (when configured) authentication,
+	// returning a structured [PingResult] on success.
+	Ping(ctx context.Context) (PingResult, error)
 
 	// Execute runs a SQL query or statement and returns a streaming response body.
 	// Callers must close ExecuteResponse.Body when finished.

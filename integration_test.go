@@ -228,8 +228,12 @@ func TestLive_PingAndServerVersion(t *testing.T) {
 	}
 	defer client.Close()
 
-	if err := client.Ping(ctx); err != nil {
+	pingRes, err := client.Ping(ctx)
+	if err != nil {
 		t.Fatalf("Ping failed: %v", err)
+	}
+	if !pingRes.OK || pingRes.Message != "Ok." || pingRes.Latency < 0 || pingRes.Endpoint != srv.httpURL {
+		t.Fatalf("unexpected PingResult: %+v (want Endpoint=%q)", pingRes, srv.httpURL)
 	}
 
 	ver, err := client.ServerVersion(ctx)
@@ -247,8 +251,12 @@ func TestLive_PingAndServerVersion(t *testing.T) {
 		t.Fatalf("OpenDSN failed: %v", err)
 	}
 	defer dsnClient.Close()
-	if err := dsnClient.Ping(ctx); err != nil {
+	dsnPing, err := dsnClient.Ping(ctx)
+	if err != nil {
 		t.Fatalf("dsnClient.Ping failed: %v", err)
+	}
+	if !dsnPing.OK || dsnPing.Message != "Ok." || dsnPing.Latency < 0 || dsnPing.Endpoint != srv.httpURL {
+		t.Fatalf("unexpected dsnClient PingResult: %+v (want Endpoint=%q)", dsnPing, srv.httpURL)
 	}
 }
 
@@ -1161,8 +1169,12 @@ func TestLive_AuthenticationWithUsersXML(t *testing.T) {
 	}
 	defer goodClient.Close()
 
-	if err := goodClient.Ping(ctx); err != nil {
+	goodPing, err := goodClient.Ping(ctx)
+	if err != nil {
 		t.Fatalf("authenticated Ping failed: %v", err)
+	}
+	if !goodPing.OK || goodPing.Message != "Ok." || goodPing.Latency < 0 || goodPing.Endpoint != authSrv.httpURL {
+		t.Fatalf("unexpected authenticated PingResult: %+v (want Endpoint=%q)", goodPing, authSrv.httpURL)
 	}
 	user, err := coordinatordb.QueryOne[string](ctx, goodClient, "SELECT current_user()", coordinatordb.WithReadOnly())
 	if err != nil || user != "analyst" {
@@ -1179,8 +1191,8 @@ func TestLive_AuthenticationWithUsersXML(t *testing.T) {
 	}
 	defer badClient.Close()
 
-	if err := badClient.Ping(ctx); !errors.Is(err, coordinatordb.ErrCodeAuthenticationFailed) {
-		t.Fatalf("expected ErrCodeAuthenticationFailed on bad Ping, got %v", err)
+	if badPing, err := badClient.Ping(ctx); !errors.Is(err, coordinatordb.ErrCodeAuthenticationFailed) || badPing.OK {
+		t.Fatalf("expected ErrCodeAuthenticationFailed on bad Ping, got res=%+v err=%v", badPing, err)
 	}
 
 	// 3. No credentials -> ErrCodeAuthenticationRequired (401)
@@ -1310,8 +1322,8 @@ func TestLive_BinaryBytesStructEdgeCasesAndLifecycle(t *testing.T) {
 	if err := client.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
-	if err := client.Ping(ctx); !errors.Is(err, coordinatordb.ErrClosed) {
-		t.Fatalf("expected ErrClosed on Ping after Close, got %v", err)
+	if closedPing, err := client.Ping(ctx); !errors.Is(err, coordinatordb.ErrClosed) || closedPing.OK {
+		t.Fatalf("expected ErrClosed on Ping after Close, got res=%+v err=%v", closedPing, err)
 	}
 	if err := client.Exec(ctx, "SELECT 1"); !errors.Is(err, coordinatordb.ErrClosed) {
 		t.Fatalf("expected ErrClosed on Exec after Close, got %v", err)
@@ -1662,7 +1674,7 @@ type externalCountingTransport struct {
 	calls *atomic.Int32
 }
 
-func (e *externalCountingTransport) Ping(ctx context.Context) error {
+func (e *externalCountingTransport) Ping(ctx context.Context) (coordinatordb.PingResult, error) {
 	e.calls.Add(1)
 	return e.inner.Ping(ctx)
 }
@@ -1869,8 +1881,12 @@ func TestLive_NullRichTypesSessionHelpersAndMultiEndpointFailover(t *testing.T) 
 	}
 	defer client.Close()
 
-	if err := client.Ping(ctx); err != nil {
+	pingRes, err := client.Ping(ctx)
+	if err != nil {
 		t.Fatalf("multi-host Ping failover failed: %v", err)
+	}
+	if !pingRes.OK || pingRes.Message != "Ok." || pingRes.Latency < 0 || pingRes.Endpoint != srv.httpURL {
+		t.Fatalf("unexpected failover PingResult: %+v (want Endpoint=%q)", pingRes, srv.httpURL)
 	}
 
 	tbl := uniqueTable("go_null_rich")

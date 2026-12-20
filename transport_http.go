@@ -201,27 +201,27 @@ func (t *httpTransport) currentEndpointIndex() int {
 	return int(t.activeIdx.Load() % uint64(n))
 }
 
-func (t *httpTransport) Ping(ctx context.Context) error {
+func (t *httpTransport) Ping(ctx context.Context) (PingResult, error) {
 	start := t.currentEndpointIndex()
 	var lastErr error
 	for offset := 0; offset < len(t.endpoints); offset++ {
 		idx := (start + offset) % len(t.endpoints)
-		err := t.pingEndpoint(ctx, t.endpoints[idx])
+		res, err := t.pingEndpoint(ctx, t.endpoints[idx])
 		if err == nil {
 			if idx != start {
 				t.activeIdx.Store(uint64(idx))
 			}
-			return nil
+			return res, nil
 		}
 		lastErr = err
 		if offset+1 >= len(t.endpoints) || !shouldFailoverRead(ctx, err) {
-			return err
+			return PingResult{}, err
 		}
 	}
-	return lastErr
+	return PingResult{}, lastErr
 }
 
-func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) error {
+func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) (PingResult, error) {
 	timeout := t.cfg.queryTimeout
 	if timeout == 0 {
 		timeout = t.cfg.connectTimeout
@@ -229,20 +229,22 @@ func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) err
 	ctx, cancel := t.withEffectiveTimeout(ctx, timeout)
 	defer cancel()
 
-	endpoint := ep.baseURL() + "/ping"
+	baseURL := ep.baseURL()
+	endpoint := baseURL + "/ping"
 	if t.cfg.hasCredentials() {
-		endpoint = ep.baseURL() + "/"
+		endpoint = baseURL + "/"
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return fmt.Errorf("coordinatordb: build ping request: %w", err)
+		return PingResult{}, fmt.Errorf("coordinatordb: build ping request: %w", err)
 	}
 	t.applyHeaders(req, nil)
 
+	started := time.Now()
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("coordinatordb: ping %s: %w", ep.baseURL(), err)
+		return PingResult{}, fmt.Errorf("coordinatordb: ping %s: %w", baseURL, err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
@@ -251,9 +253,24 @@ func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) err
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return parseServerError(resp.StatusCode, string(body))
+		return PingResult{}, parseServerError(resp.StatusCode, string(body))
 	}
-	return nil
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return PingResult{}, fmt.Errorf("coordinatordb: read ping response from %s: %w", baseURL, err)
+	}
+	latency := time.Since(started)
+	msg := strings.TrimSpace(string(body))
+	if msg == "" {
+		msg = "Ok."
+	}
+	return PingResult{
+		OK:       true,
+		Message:  msg,
+		Latency:  latency,
+		Endpoint: baseURL,
+	}, nil
 }
 
 func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*ExecuteResponse, error) {

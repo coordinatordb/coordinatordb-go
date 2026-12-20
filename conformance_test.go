@@ -22,10 +22,11 @@ func TestContractSpec_ErrorCodes(t *testing.T) {
 	}
 	var spec struct {
 		Codes []struct {
-			Code      int    `json:"code"`
-			Name      string `json:"name"`
-			Category  string `json:"category"`
-			Retryable bool   `json:"retryable"`
+			Code       int    `json:"code"`
+			Name       string `json:"name"`
+			Category   string `json:"category"`
+			HTTPStatus int    `json:"http_status"`
+			Retryable  bool   `json:"retryable"`
 		} `json:"codes"`
 	}
 	if err := json.Unmarshal(data, &spec); err != nil {
@@ -33,6 +34,18 @@ func TestContractSpec_ErrorCodes(t *testing.T) {
 	}
 	if len(spec.Codes) != len(errorCodeNames) {
 		t.Fatalf("error code count mismatch: spec=%d go=%d", len(spec.Codes), len(errorCodeNames))
+	}
+	expectedHTTPStatus := map[int]int{
+		1017: 403, // READ_ONLY
+		1106: 403, // ACCESS_DENIED
+		1110: 409, // TRANSACTION_CONFLICT
+		3000: 500, // IO_ERROR
+		5004: 500, // INTERNAL_ERROR
+		5007: 401, // AUTHENTICATION_REQUIRED
+		5008: 401, // AUTHENTICATION_FAILED
+		6003: 503, // TOO_MANY_QUERIES
+		6004: 503, // TOO_MANY_CONNECTIONS
+		6005: 504, // TIMEOUT_EXCEEDED
 	}
 	for _, entry := range spec.Codes {
 		code := ErrorCode(entry.Code)
@@ -42,7 +55,14 @@ func TestContractSpec_ErrorCodes(t *testing.T) {
 		if got := string(code.Category()); got != entry.Category {
 			t.Fatalf("code %d Category()=%q, want %q", entry.Code, got, entry.Category)
 		}
-		errObj := &Error{Code: code, Name: entry.Name}
+		wantStatus := 400
+		if s, ok := expectedHTTPStatus[entry.Code]; ok {
+			wantStatus = s
+		}
+		if entry.HTTPStatus != wantStatus {
+			t.Fatalf("code %d (%s) http_status=%d, want %d", entry.Code, entry.Name, entry.HTTPStatus, wantStatus)
+		}
+		errObj := &Error{Code: code, Name: entry.Name, HTTPStatus: entry.HTTPStatus}
 		if got := errObj.IsRetryable(); got != entry.Retryable {
 			t.Fatalf("code %d (%s) IsRetryable()=%v, want %v", entry.Code, entry.Name, got, entry.Retryable)
 		}
@@ -335,7 +355,9 @@ func (f failingReadCloser) Close() error             { return nil }
 
 type mockExecTransport struct{ err error }
 
-func (m mockExecTransport) Ping(context.Context) error { return nil }
+func (m mockExecTransport) Ping(context.Context) (PingResult, error) {
+	return PingResult{OK: true, Message: "Ok."}, nil
+}
 func (m mockExecTransport) Execute(context.Context, *ExecuteRequest) (*ExecuteResponse, error) {
 	return &ExecuteResponse{Body: failingReadCloser{err: m.err}, StatusCode: 200}, nil
 }

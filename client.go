@@ -81,10 +81,12 @@ func (c *Client) Close() error {
 }
 
 // Ping verifies server reachability and (when credentials are configured)
-// authentication against CoordinatorDB.
-func (c *Client) Ping(ctx context.Context) error {
+// authentication against CoordinatorDB, returning a structured [PingResult]
+// containing the server response message, round-trip latency, and responding
+// endpoint base URL.
+func (c *Client) Ping(ctx context.Context) (PingResult, error) {
 	if c.closed.Load() {
-		return ErrClosed
+		return PingResult{}, ErrClosed
 	}
 	return c.transport.Ping(ctx)
 }
@@ -286,6 +288,11 @@ func (c *Client) BeginTx(ctx context.Context, opts ...TxOption) (*Tx, error) {
 	}
 	if ro {
 		sessOpts = append(sessOpts, WithSessionReadOnly())
+	} else {
+		sessOpts = append(sessOpts, func(sc *sessionConfig) {
+			v := false
+			sc.readOnly = &v
+		})
 	}
 	for k, v := range cfg.headers {
 		sessOpts = append(sessOpts, WithSessionHeader(k, v))

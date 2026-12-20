@@ -130,7 +130,8 @@ func (c *sqlConn) Ping(ctx context.Context) error {
 	if c.closed || c.client.closed.Load() {
 		return driver.ErrBadConn
 	}
-	return c.client.Ping(ctx)
+	_, err := c.client.Ping(ctx)
+	return err
 }
 
 func (c *sqlConn) IsValid() bool {

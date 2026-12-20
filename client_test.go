@@ -103,8 +103,12 @@ func TestClientMockHTTPFlows(t *testing.T) {
 	defer client.Close()
 
 	// Ping with credentials hits "/"
-	if err := client.Ping(ctx); err != nil {
+	pingRes, err := client.Ping(ctx)
+	if err != nil {
 		t.Fatalf("Ping failed: %v", err)
+	}
+	if !pingRes.OK || pingRes.Message != "Ok." || pingRes.Latency < 0 || pingRes.Endpoint != srv.URL {
+		t.Fatalf("unexpected PingResult: %+v (want Endpoint=%q)", pingRes, srv.URL)
 	}
 	if lastAuth == "" || lastUA != "test-agent/1.0" || lastProxyHdr != "tok-123" {
 		t.Fatalf("unexpected headers: auth=%q ua=%q proxy=%q", lastAuth, lastUA, lastProxyHdr)
@@ -212,7 +216,10 @@ func TestClientDisablesRedirects(t *testing.T) {
 	}
 	defer client.Close()
 
-	err = client.Ping(context.Background())
+	pingRes, err := client.Ping(context.Background())
+	if pingRes.OK || pingRes.Endpoint != "" {
+		t.Fatalf("expected zero PingResult on redirect error, got %+v", pingRes)
+	}
 	var cdbErr *Error
 	if !errors.As(err, &cdbErr) || cdbErr.HTTPStatus != http.StatusFound {
 		t.Fatalf("expected HTTP 302 error without following redirect, got %v", err)
@@ -376,8 +383,12 @@ func TestClientHTTPSCustomCAAndMTLS(t *testing.T) {
 	}
 	defer client.Close()
 
-	if err := client.Ping(context.Background()); err != nil {
+	pingRes, err := client.Ping(context.Background())
+	if err != nil {
 		t.Fatalf("mTLS Ping failed: %v", err)
+	}
+	if !pingRes.OK || pingRes.Message != "Ok." || pingRes.Latency < 0 || pingRes.Endpoint != srv.URL {
+		t.Fatalf("unexpected mTLS PingResult: %+v (want Endpoint=%q)", pingRes, srv.URL)
 	}
 }
 
@@ -386,7 +397,7 @@ type countingTransport struct {
 	calls atomic.Int32
 }
 
-func (c *countingTransport) Ping(ctx context.Context) error {
+func (c *countingTransport) Ping(ctx context.Context) (PingResult, error) {
 	c.calls.Add(1)
 	return c.inner.Ping(ctx)
 }
@@ -432,8 +443,12 @@ func TestCustomTransportExtensibility(t *testing.T) {
 	}
 	defer client.Close()
 
-	if err := client.Ping(context.Background()); err != nil {
+	pingRes, err := client.Ping(context.Background())
+	if err != nil {
 		t.Fatalf("Ping failed: %v", err)
+	}
+	if !pingRes.OK || pingRes.Message != "Ok." || pingRes.Latency < 0 || pingRes.Endpoint != srv.URL {
+		t.Fatalf("unexpected PingResult: %+v (want Endpoint=%q)", pingRes, srv.URL)
 	}
 	if wrapped.calls.Load() != 1 {
 		t.Fatalf("expected 1 transport call, got %d", wrapped.calls.Load())
@@ -453,8 +468,12 @@ func TestCustomTransportExtensibility(t *testing.T) {
 		t.Fatalf("Open with WrapTransport failed: %v", err)
 	}
 	defer client2.Close()
-	if err := client2.Ping(context.Background()); err != nil {
+	pingRes2, err := client2.Ping(context.Background())
+	if err != nil {
 		t.Fatalf("client2.Ping failed: %v", err)
+	}
+	if !pingRes2.OK || pingRes2.Message != "Ok." || pingRes2.Latency < 0 || pingRes2.Endpoint != srv.URL {
+		t.Fatalf("unexpected client2 PingResult: %+v (want Endpoint=%q)", pingRes2, srv.URL)
 	}
 	if wrapCalls.Load() != 1 {
 		t.Fatalf("expected WrapTransport to be called once")
@@ -638,8 +657,12 @@ func TestMultiEndpointFailoverAndSessionPinning(t *testing.T) {
 	defer client.Close()
 
 	// 1. Ping fails over dead -> node0 (NOT_METASTORE_LEADER) -> node1 (OK)
-	if err := client.Ping(ctx); err != nil {
+	pingRes, err := client.Ping(ctx)
+	if err != nil {
 		t.Fatalf("Ping failover failed: %v", err)
+	}
+	if !pingRes.OK || pingRes.Message != "Ok." || pingRes.Latency < 0 || pingRes.Endpoint != node1.URL {
+		t.Fatalf("unexpected failover PingResult: %+v (want Endpoint=%q)", pingRes, node1.URL)
 	}
 	if node0Hits.Load() != 1 || node1Hits.Load() != 1 {
 		t.Fatalf("expected failover path node0=1 node1=1, got node0=%d node1=%d", node0Hits.Load(), node1Hits.Load())
@@ -663,5 +686,78 @@ func TestMultiEndpointFailoverAndSessionPinning(t *testing.T) {
 	}
 	if !node1Closed.Load() {
 		t.Fatalf("expected session_close=1 to be sent to pinned node1")
+	}
+}
+
+func TestPingResultEdgeCasesAndRetries(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Empty 200 OK body defaults Message to "Ok." and PathPrefix is included in Endpoint.
+	var lastPath string
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastPath = r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer emptySrv.Close()
+
+	c1, err := Open(&Options{
+		Addr:       emptySrv.URL,
+		PathPrefix: "/prefix",
+	})
+	if err != nil {
+		t.Fatalf("Open c1 failed: %v", err)
+	}
+	res, err := c1.Ping(ctx)
+	if err != nil {
+		t.Fatalf("c1.Ping failed: %v", err)
+	}
+	wantEndpoint := emptySrv.URL + "/prefix"
+	if lastPath != "/prefix/ping" {
+		t.Fatalf("expected /prefix/ping, got %q", lastPath)
+	}
+	if !res.OK || res.Message != "Ok." || res.Latency < 0 || res.Endpoint != wantEndpoint {
+		t.Fatalf("unexpected empty-body PingResult: %+v (want Endpoint=%q)", res, wantEndpoint)
+	}
+	if err := c1.Close(); err != nil {
+		t.Fatalf("c1.Close failed: %v", err)
+	}
+	if closedRes, err := c1.Ping(ctx); !errors.Is(err, ErrClosed) || closedRes != (PingResult{}) {
+		t.Fatalf("expected ErrClosed and zero PingResult after Close, got res=%+v err=%v", closedRes, err)
+	}
+
+	// 2. RetryPolicy retries transient 503 on Ping and returns trimmed body on success.
+	var attempts atomic.Int32
+	retrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("CoordinatorDB::Exception [code=6004 name=TOO_MANY_CONNECTIONS]: busy"))
+			return
+		}
+		_, _ = w.Write([]byte("  Ok.\r\n"))
+	}))
+	defer retrySrv.Close()
+
+	c2, err := Open(&Options{
+		Addr: retrySrv.URL,
+		Retry: &RetryPolicy{
+			MaxRetries:     3,
+			InitialBackoff: 2 * time.Millisecond,
+			MaxBackoff:     10 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open c2 failed: %v", err)
+	}
+	defer c2.Close()
+
+	res2, err := c2.Ping(ctx)
+	if err != nil {
+		t.Fatalf("c2.Ping with retry failed: %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 ping attempts, got %d", attempts.Load())
+	}
+	if !res2.OK || res2.Message != "Ok." || res2.Latency < 0 || res2.Endpoint != retrySrv.URL {
+		t.Fatalf("unexpected retry PingResult: %+v (want Endpoint=%q)", res2, retrySrv.URL)
 	}
 }

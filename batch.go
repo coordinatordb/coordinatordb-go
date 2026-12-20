@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"reflect"
 	"strings"
 	"sync"
@@ -349,6 +351,23 @@ func formatTSVCellValue(v any) (string, bool, error) {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() == reflect.Pointer && rv.IsNil() {
 		return "", true, nil
+	}
+	switch val := v.(type) {
+	case []byte:
+		if val == nil {
+			return "", true, nil
+		}
+		return string(val), false, nil
+	case json.RawMessage:
+		if val == nil {
+			return "", true, nil
+		}
+		return string(val), false, nil
+	case netip.Addr:
+		if !val.IsValid() {
+			return "", true, nil
+		}
+		return val.String(), false, nil
 	}
 	if valuer, ok := v.(driver.Valuer); ok {
 		dv, err := valuer.Value()
