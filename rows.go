@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"net/netip"
 	"reflect"
 	"strconv"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"time"
 	"unicode"
 )
+
+const keepAliveDrainLimit = 512
 
 // Rows streams tabular query results from CoordinatorDB in O(1) memory.
 //
@@ -33,7 +36,25 @@ type Rows struct {
 	hasRow   bool
 }
 
-func newRows(body io.ReadCloser) (*Rows, error) {
+func newRows(body io.ReadCloser, contentType string) (*Rows, error) {
+	// If the server explicitly reported a headerless TSV response, avoid silently
+	// misinterpreting data row 1 as column names.
+	ctLower := strings.ToLower(contentType)
+	if strings.Contains(ctLower, "text/tab-separated-values") && !strings.Contains(ctLower, "header=present") {
+		// Still allow empty bodies (DDL/DML with 0 bytes).
+		br := newTSVStreamReader(body)
+		firstLine, err := br.readLine()
+		if errors.Is(err, io.EOF) {
+			_ = body.Close()
+			return &Rows{body: body, eof: true, closed: true}, nil
+		}
+		_ = body.Close()
+		if err != nil {
+			return nil, fmt.Errorf("coordinatordb: read response: %w", err)
+		}
+		return nil, fmt.Errorf("coordinatordb: query returned headerless TSV (%q, first line %q); remove explicit FORMAT clause or use Client.Export", contentType, string(firstLine))
+	}
+
 	r := &Rows{
 		body: body,
 		tsv:  newTSVStreamReader(body),
@@ -117,6 +138,10 @@ func (r *Rows) Err() error {
 }
 
 // Close closes the underlying HTTP response stream. Safe to call multiple times.
+//
+// When a small response (such as a single-row QueryRow result) has not yet
+// reached EOF, Close drains up to 512 bytes so the HTTP/1.1 keep-alive
+// connection can be reused cleanly without reading large abandoned streams.
 func (r *Rows) Close() error {
 	if r.closed {
 		return nil
@@ -124,6 +149,9 @@ func (r *Rows) Close() error {
 	r.closed = true
 	r.hasRow = false
 	if r.body != nil {
+		if !r.eof && r.err == nil && r.tsv != nil && r.tsv.br != nil {
+			_, _ = io.CopyN(io.Discard, r.tsv.br, keepAliveDrainLimit)
+		}
 		return r.body.Close()
 	}
 	return nil
@@ -328,14 +356,23 @@ func scanCell(dest any, cell tsvCell, colType ColumnType) error {
 		return errors.New("destination pointer is nil")
 	}
 
-	// Handle sql.Scanner (Null[T], Decimal, BigInt, UUID, Date, sql.NullString, etc.) first.
+	// Preserve full ColumnType metadata (JSON, Array/Map inner Timezones, Tuple)
+	// for Null[T] before falling back to generic database/sql.Scanner.
+	if cs, ok := dest.(columnScanner); ok {
+		return cs.scanColumn(cell, colType)
+	}
+
+	// Handle sql.Scanner (Decimal, BigInt, UUID, Date, sql.NullString, etc.) next.
 	if scanner, ok := dest.(sql.Scanner); ok {
 		if cell.isNull {
 			return scanner.Scan(nil)
 		}
-		// Pass []byte for String/FixedString to preserve raw bytes, or natural value for typed scanners.
+		// Copy []byte for String/FixedString so custom scanners can retain slices safely
+		// while preserving arbitrary binary bytes.
 		if colType.stringTSVValue {
-			return scanner.Scan(cell.data)
+			cp := make([]byte, len(cell.data))
+			copy(cp, cell.data)
+			return scanner.Scan(cp)
 		}
 		if strings.EqualFold(colType.BaseType, "DateTime") || strings.EqualFold(colType.BaseType, "DateTime64") {
 			if t, err := parseDateTime(string(cell.data), colType.Timezone); err == nil {
@@ -378,6 +415,17 @@ func scanCell(dest any, cell tsvCell, colType ColumnType) error {
 		cp := make(json.RawMessage, len(cell.data))
 		copy(cp, cell.data)
 		*d = cp
+		return nil
+	case *netip.Addr:
+		if cell.isNull {
+			*d = netip.Addr{}
+			return nil
+		}
+		addr, err := netip.ParseAddr(strings.TrimSpace(string(cell.data)))
+		if err != nil {
+			return err
+		}
+		*d = addr
 		return nil
 	case *bool:
 		if cell.isNull {
@@ -556,7 +604,8 @@ func scanCell(dest any, cell tsvCell, colType ColumnType) error {
 	}
 
 	// Reflection fallback: pointer-to-pointer (**T for nullable fields), defined types,
-	// slices (CoordinatorDB Array(T)), maps (CoordinatorDB Map(K, V)), and JSON structs.
+	// slices (CoordinatorDB Array(T)), maps (CoordinatorDB Map(K, V) or JSON),
+	// tuples (CoordinatorDB Tuple(...)), and JSON structs.
 	rv := reflect.ValueOf(dest)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return fmt.Errorf("destination must be a non-nil pointer, got %T", dest)
@@ -615,10 +664,23 @@ func scanCell(dest any, cell tsvCell, colType ColumnType) error {
 		elem.SetFloat(v)
 		return nil
 	case reflect.Slice:
-		return scanArrayText(elem, text)
+		if strings.EqualFold(colType.BaseType, "JSON") {
+			return json.Unmarshal(cell.data, dest)
+		}
+		if strings.EqualFold(colType.BaseType, "Tuple") || (len(text) >= 2 && text[0] == '(' && text[len(text)-1] == ')') {
+			return scanTupleToSlice(elem, text, colType)
+		}
+		return scanArrayText(elem, text, colType)
 	case reflect.Map:
-		return scanMapText(elem, text)
+		if strings.EqualFold(colType.BaseType, "JSON") {
+			return json.Unmarshal(cell.data, dest)
+		}
+		return scanMapText(elem, text, colType)
 	case reflect.Struct:
+		// Support Tuple(...) columns scanned into a Go struct.
+		if strings.EqualFold(colType.BaseType, "Tuple") || (len(text) >= 2 && text[0] == '(' && text[len(text)-1] == ')') {
+			return scanTupleToStruct(elem, text, colType)
+		}
 		// Support JSON columns scanned directly into a Go struct.
 		if strings.EqualFold(colType.BaseType, "JSON") || (len(text) > 0 && text[0] == '{') {
 			return json.Unmarshal(cell.data, dest)
@@ -653,7 +715,7 @@ func parseFloatText(s string, bitSize int) (float64, error) {
 }
 
 // scanArrayText parses CoordinatorDB's array text format such as [1,2,3] or ['a','it\'s',NULL].
-func scanArrayText(dstSlice reflect.Value, text string) error {
+func scanArrayText(dstSlice reflect.Value, text string, colType ColumnType) error {
 	trimmed := strings.TrimSpace(text)
 	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
 		return fmt.Errorf("invalid array literal %q", text)
@@ -669,9 +731,13 @@ func scanArrayText(dstSlice reflect.Value, text string) error {
 	}
 	out := reflect.MakeSlice(dstSlice.Type(), len(items), len(items))
 	elemType := dstSlice.Type().Elem()
+	elemColType := ColumnType{BaseType: inferColTypeFromReflect(elemType)}
+	if colType.ElementType != nil {
+		elemColType = *colType.ElementType
+	}
 	for i, item := range items {
 		cell := compositeItemToCell(item)
-		if err := scanCell(out.Index(i).Addr().Interface(), cell, ColumnType{BaseType: inferColTypeFromReflect(elemType)}); err != nil {
+		if err := scanCell(out.Index(i).Addr().Interface(), cell, elemColType); err != nil {
 			return fmt.Errorf("array index %d: %w", i, err)
 		}
 	}
@@ -680,7 +746,7 @@ func scanArrayText(dstSlice reflect.Value, text string) error {
 }
 
 // scanMapText parses CoordinatorDB's map text format such as {'a':1,'b':2}.
-func scanMapText(dstMap reflect.Value, text string) error {
+func scanMapText(dstMap reflect.Value, text string, colType ColumnType) error {
 	trimmed := strings.TrimSpace(text)
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return fmt.Errorf("invalid map literal %q", text)
@@ -697,6 +763,14 @@ func scanMapText(dstMap reflect.Value, text string) error {
 	}
 	keyType := dstMap.Type().Key()
 	valType := dstMap.Type().Elem()
+	keyColType := ColumnType{BaseType: inferColTypeFromReflect(keyType)}
+	if colType.KeyType != nil {
+		keyColType = *colType.KeyType
+	}
+	valColType := ColumnType{BaseType: inferColTypeFromReflect(valType)}
+	if colType.ValueType != nil {
+		valColType = *colType.ValueType
+	}
 	for _, entry := range entries {
 		colon := findTopLevelColon(entry)
 		if colon < 0 {
@@ -706,15 +780,99 @@ func scanMapText(dstMap reflect.Value, text string) error {
 		vRaw := strings.TrimSpace(entry[colon+1:])
 		kPtr := reflect.New(keyType)
 		vPtr := reflect.New(valType)
-		if err := scanCell(kPtr.Interface(), compositeItemToCell(kRaw), ColumnType{BaseType: inferColTypeFromReflect(keyType)}); err != nil {
+		if err := scanCell(kPtr.Interface(), compositeItemToCell(kRaw), keyColType); err != nil {
 			return fmt.Errorf("map key %q: %w", kRaw, err)
 		}
-		if err := scanCell(vPtr.Interface(), compositeItemToCell(vRaw), ColumnType{BaseType: inferColTypeFromReflect(valType)}); err != nil {
+		if err := scanCell(vPtr.Interface(), compositeItemToCell(vRaw), valColType); err != nil {
 			return fmt.Errorf("map value %q: %w", vRaw, err)
 		}
 		out.SetMapIndex(kPtr.Elem(), vPtr.Elem())
 	}
 	dstMap.Set(out)
+	return nil
+}
+
+func scanTupleToSlice(dstSlice reflect.Value, text string, colType ColumnType) error {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 2 || trimmed[0] != '(' || trimmed[len(trimmed)-1] != ')' {
+		return fmt.Errorf("invalid tuple literal %q", text)
+	}
+	inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	if inner == "" {
+		dstSlice.Set(reflect.MakeSlice(dstSlice.Type(), 0, 0))
+		return nil
+	}
+	items, err := splitCompositeItems(inner)
+	if err != nil {
+		return err
+	}
+	out := reflect.MakeSlice(dstSlice.Type(), len(items), len(items))
+	elemType := dstSlice.Type().Elem()
+	for i, item := range items {
+		ct := ColumnType{BaseType: inferColTypeFromReflect(elemType)}
+		if i < len(colType.TupleTypes) {
+			ct = colType.TupleTypes[i]
+		}
+		if err := scanCell(out.Index(i).Addr().Interface(), compositeItemToCell(item), ct); err != nil {
+			return fmt.Errorf("tuple element %d: %w", i, err)
+		}
+	}
+	dstSlice.Set(out)
+	return nil
+}
+
+func scanTupleToStruct(elem reflect.Value, text string, colType ColumnType) error {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 2 || trimmed[0] != '(' || trimmed[len(trimmed)-1] != ')' {
+		return fmt.Errorf("invalid tuple literal %q", text)
+	}
+	inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+	if inner == "" {
+		return nil
+	}
+	items, err := splitCompositeItems(inner)
+	if err != nil {
+		return err
+	}
+	mapping := getStructMapping(elem.Type())
+	// Match named tuple elements by name when all elements are named, otherwise positionally.
+	named := len(colType.TupleTypes) == len(items)
+	if named {
+		for _, tt := range colType.TupleTypes {
+			if tt.Name == "" {
+				named = false
+				break
+			}
+		}
+	}
+	if named {
+		for i, item := range items {
+			tt := colType.TupleTypes[i]
+			fi, ok := mapping.lookup(tt.Name)
+			if !ok {
+				continue
+			}
+			fv := fieldByIndexAlloc(elem, fi.index)
+			if err := scanCell(fv.Addr().Interface(), compositeItemToCell(item), tt); err != nil {
+				return fmt.Errorf("tuple field %q: %w", tt.Name, err)
+			}
+		}
+		return nil
+	}
+	if len(mapping.fields) < len(items) {
+		return fmt.Errorf("struct %s has %d field(s), tuple has %d element(s)", elem.Type(), len(mapping.fields), len(items))
+	}
+	for i, item := range items {
+		fi := mapping.fields[i]
+		fv := fieldByIndexAlloc(elem, fi.index)
+		ct := ColumnType{BaseType: inferColTypeFromReflect(fv.Type())}
+		if i < len(colType.TupleTypes) {
+			ct = colType.TupleTypes[i]
+		}
+		if err := scanCell(fv.Addr().Interface(), compositeItemToCell(item), ct); err != nil {
+			return fmt.Errorf("tuple element %d into field %s: %w", i, fi.name, err)
+		}
+	}
 	return nil
 }
 
@@ -798,6 +956,24 @@ func compositeItemToCell(item string) tsvCell {
 func inferColTypeFromReflect(t reflect.Type) string {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
+	}
+	if t == typeTime {
+		return "DateTime"
+	}
+	if t == typeDate {
+		return "Date"
+	}
+	if t == typeDecimal {
+		return "Decimal"
+	}
+	if t == typeBigInt {
+		return "Int128"
+	}
+	if t == typeUUID {
+		return "UUID"
+	}
+	if t == typeNetIPAddr {
+		return "IPv6"
 	}
 	switch t.Kind() {
 	case reflect.Bool:
@@ -1029,18 +1205,20 @@ func toSnakeCase(s string) string {
 }
 
 var (
-	typeTime    = reflect.TypeOf(time.Time{})
-	typeDecimal = reflect.TypeOf(Decimal{})
-	typeBigInt  = reflect.TypeOf(BigInt{})
-	typeDate    = reflect.TypeOf(Date{})
-	typeScanner = reflect.TypeOf((*sql.Scanner)(nil)).Elem()
+	typeTime      = reflect.TypeOf(time.Time{})
+	typeDecimal   = reflect.TypeOf(Decimal{})
+	typeBigInt    = reflect.TypeOf(BigInt{})
+	typeDate      = reflect.TypeOf(Date{})
+	typeUUID      = reflect.TypeOf(UUID{})
+	typeNetIPAddr = reflect.TypeOf(netip.Addr{})
+	typeScanner   = reflect.TypeOf((*sql.Scanner)(nil)).Elem()
 )
 
 // isScalarStructType reports whether a struct type represents a single SQL column
-// value (such as time.Time, Decimal, BigInt, Date, Null[T], or sql.NullString)
-// rather than a multi-column row struct.
+// value (such as time.Time, Decimal, BigInt, Date, netip.Addr, Null[T], or
+// sql.NullString) rather than a multi-column row struct.
 func isScalarStructType(t reflect.Type) bool {
-	if t == typeTime || t == typeDecimal || t == typeBigInt || t == typeDate {
+	if t == typeTime || t == typeDecimal || t == typeBigInt || t == typeDate || t == typeNetIPAddr {
 		return true
 	}
 	if reflect.PointerTo(t).Implements(typeScanner) {

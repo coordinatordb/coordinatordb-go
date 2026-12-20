@@ -45,7 +45,7 @@ func TestTSVParserExactEscapes(t *testing.T) {
 func TestTSVStreamReaderLongLine(t *testing.T) {
 	big := strings.Repeat("x", 200*1024)
 	input := "col\nString\n" + big + "\n"
-	rows, err := newRows(nopCloser{strings.NewReader(input)})
+	rows, err := newRows(nopCloser{strings.NewReader(input)}, "text/tab-separated-values; charset=UTF-8; header=present")
 	if err != nil {
 		t.Fatalf("newRows failed: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestTSVStreamReaderLongLine(t *testing.T) {
 
 func TestTSVShortHeaderBufferReuse(t *testing.T) {
 	input := "id\tscore\nUInt64\tFloat64\n1\t2.5\n"
-	rows, err := newRows(nopCloser{strings.NewReader(input)})
+	rows, err := newRows(nopCloser{strings.NewReader(input)}, "text/tab-separated-values; charset=UTF-8; header=present")
 	if err != nil {
 		t.Fatalf("newRows failed: %v", err)
 	}
@@ -88,6 +88,14 @@ func TestTSVShortHeaderBufferReuse(t *testing.T) {
 	}
 	if h.ID != 1 || h.Score != 2.5 {
 		t.Fatalf("unexpected Hit: %+v", h)
+	}
+}
+
+func TestTSVHeaderlessRejection(t *testing.T) {
+	input := "1\t2.5\n"
+	_, err := newRows(nopCloser{strings.NewReader(input)}, "text/tab-separated-values; charset=UTF-8")
+	if err == nil {
+		t.Fatalf("expected error for headerless TSV response")
 	}
 }
 

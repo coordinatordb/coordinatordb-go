@@ -12,6 +12,19 @@ import (
 	"time"
 )
 
+// nullableValue is implemented by Null[T] so formatSQLLiteral and formatHTTPParam
+// can unwrap the concrete Go value without losing type fidelity via driver.Valuer.
+type nullableValue interface {
+	nullUnwrap() (any, bool)
+}
+
+// columnScanner is implemented by Null[T] so scanCell can preserve full
+// ColumnType metadata (such as JSON base type or nested Array/Map Timezone)
+// instead of erasing it through database/sql.Scanner.
+type columnScanner interface {
+	scanColumn(cell tsvCell, colType ColumnType) error
+}
+
 // ColumnType describes the CoordinatorDB SQL type metadata of a result column.
 type ColumnType struct {
 	// Name is the column name or alias returned by the query.
@@ -35,12 +48,23 @@ type ColumnType struct {
 	// Timezone is the parsed IANA location for DateTime/DateTime64 columns with explicit time zones.
 	Timezone *time.Location
 
+	// ElementType holds the parsed element type for Array(T) columns.
+	ElementType *ColumnType
+
+	// KeyType and ValueType hold the parsed key/value types for Map(K, V) columns.
+	KeyType   *ColumnType
+	ValueType *ColumnType
+
+	// TupleTypes holds the parsed element types for Tuple(...) columns.
+	TupleTypes []ColumnType
+
 	// stringTSVValue mirrors coordinator-output/src/tsv.rs::is_string_value.
 	stringTSVValue bool
 }
 
 // ParseColumnType parses a CoordinatorDB SQL type declaration (such as
-// "LowCardinality(Nullable(String))" or "DateTime64(6, 'UTC')") into [ColumnType].
+// "LowCardinality(Nullable(String))", "DateTime64(6, 'UTC')", or
+// "Map(String, Array(DateTime64(3, 'UTC')))") into [ColumnType].
 func ParseColumnType(name, rawType string) ColumnType {
 	original := strings.TrimSpace(rawType)
 	if original == "" {
@@ -123,7 +147,14 @@ doneUnwrap:
 	case "UINT256":
 		ct.BaseType = "UInt256"
 		ct.Precision = 78
-	case "FLOAT16", "BFLOAT16", "FLOAT32":
+	case "FLOAT16":
+		ct.BaseType = "Float16"
+		ct.Precision = 7
+	case "BFLOAT16":
+		ct.BaseType = "BFloat16"
+		ct.Precision = 7
+	case "FLOAT32":
+		ct.BaseType = "Float32"
 		ct.Precision = 7
 	case "FLOAT64":
 		ct.BaseType = "Float64"
@@ -138,7 +169,11 @@ doneUnwrap:
 		ct.BaseType = "FixedString"
 		ct.Precision = parseFirstIntArg(args, 0)
 		ct.stringTSVValue = true
-	case "DATE", "DATE32":
+	case "DATE":
+		ct.BaseType = "Date"
+		ct.Precision = 10
+	case "DATE32":
+		ct.BaseType = "Date32"
 		ct.Precision = 10
 	case "TIME":
 		ct.BaseType = "Time"
@@ -171,6 +206,32 @@ doneUnwrap:
 	case "IPV6":
 		ct.BaseType = "IPv6"
 		ct.Precision = 39
+	case "JSON":
+		ct.BaseType = "JSON"
+	case "ARRAY":
+		ct.BaseType = "Array"
+		if args != "" {
+			elem := ParseColumnType("", args)
+			ct.ElementType = &elem
+		}
+	case "MAP":
+		ct.BaseType = "Map"
+		if comma := findTopLevelComma(args); comma >= 0 {
+			k := ParseColumnType("", strings.TrimSpace(args[:comma]))
+			v := ParseColumnType("", strings.TrimSpace(args[comma+1:]))
+			ct.KeyType = &k
+			ct.ValueType = &v
+		}
+	case "TUPLE":
+		ct.BaseType = "Tuple"
+		if args != "" {
+			parts := splitTopLevelCommas(args)
+			ct.TupleTypes = make([]ColumnType, 0, len(parts))
+			for _, part := range parts {
+				tName, tType := parseTupleElementDecl(part)
+				ct.TupleTypes = append(ct.TupleTypes, ParseColumnType(tName, tType))
+			}
+		}
 	}
 
 	return ct
@@ -273,6 +334,57 @@ func findTopLevelComma(s string) int {
 	return -1
 }
 
+func splitTopLevelCommas(s string) []string {
+	var parts []string
+	depth := 0
+	inQuote := false
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if c == '\\' && i+1 < len(s) {
+				i++
+			} else if c == '\'' {
+				inQuote = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inQuote = true
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, strings.TrimSpace(s[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, strings.TrimSpace(s[start:]))
+	return parts
+}
+
+// parseTupleElementDecl handles both anonymous ("String") and named ("x Int64") tuple elements.
+func parseTupleElementDecl(decl string) (string, string) {
+	trimmed := strings.TrimSpace(decl)
+	// Named element has a space before any '(' (e.g. "x Int64" or "`a` Array(Int64)").
+	open := strings.IndexByte(trimmed, '(')
+	space := strings.IndexAny(trimmed, " \t")
+	if space > 0 && (open < 0 || space < open) {
+		name := strings.Trim(strings.TrimSpace(trimmed[:space]), "`\"")
+		rest := strings.TrimSpace(trimmed[space+1:])
+		if rest != "" {
+			return name, rest
+		}
+	}
+	return "", trimmed
+}
+
 func parseDecimalArgs(args string) (int, int) {
 	if args == "" {
 		return 18, 0
@@ -344,6 +456,29 @@ func NewNull[T any](v T) Null[T] {
 // NullOf returns a SQL NULL value of type [Null][T].
 func NullOf[T any]() Null[T] {
 	return Null[T]{}
+}
+
+func (n Null[T]) nullUnwrap() (any, bool) {
+	if !n.Valid {
+		return nil, false
+	}
+	return n.V, true
+}
+
+func (n *Null[T]) scanColumn(cell tsvCell, colType ColumnType) error {
+	if cell.isNull {
+		var zero T
+		n.V = zero
+		n.Valid = false
+		return nil
+	}
+	innerType := colType
+	innerType.Nullable = false
+	if err := scanCell(&n.V, cell, innerType); err != nil {
+		return err
+	}
+	n.Valid = true
+	return nil
 }
 
 // Scan implements [database/sql.Scanner].

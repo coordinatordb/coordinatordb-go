@@ -8,6 +8,9 @@ import (
 
 // tsvCell represents a single decoded TSV cell; isNull distinguishes SQL NULL
 // (\N) from an empty string ("").
+//
+// data may alias tsvStreamReader's internal line buffer and is valid until the
+// next readLine call; callers that expose []byte outside Rows must copy it.
 type tsvCell struct {
 	data   []byte
 	isNull bool
@@ -69,7 +72,9 @@ func parseTSVHeaderLine(line []byte) []string {
 	return out
 }
 
-// parseTSVDataLine splits a TSV data row into cells into dst (reusing its backing array).
+// parseTSVDataLine splits a TSV data row into cells in dst (reusing its backing array).
+// Cells without escape sequences alias line directly (zero heap allocations per cell);
+// Scan/Values/Map copy or parse cell.data before the next Next() overwrites line.
 func parseTSVDataLine(line []byte, colTypes []ColumnType, dst []tsvCell) []tsvCell {
 	expected := len(colTypes)
 	if cap(dst) < expected {
@@ -86,11 +91,10 @@ func parseTSVDataLine(line []byte, colTypes []ColumnType, dst []tsvCell) []tsvCe
 			if len(raw) == 2 && raw[0] == '\\' && raw[1] == 'N' {
 				dst[colIdx] = tsvCell{data: nil, isNull: true}
 			} else {
-				unesc := unescapeTSVBytes(raw, colTypes[colIdx].stringTSVValue)
-				// Copy out of the shared line buffer so callers can safely retain strings/slices.
-				cp := make([]byte, len(unesc))
-				copy(cp, unesc)
-				dst[colIdx] = tsvCell{data: cp, isNull: false}
+				dst[colIdx] = tsvCell{
+					data:   unescapeTSVBytes(raw, colTypes[colIdx].stringTSVValue),
+					isNull: false,
+				}
 			}
 			colIdx++
 			start = i + 1

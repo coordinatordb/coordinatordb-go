@@ -5,6 +5,13 @@ import (
 	"reflect"
 )
 
+// Querier is implemented by [*Client], [*Session], and [*Tx], allowing generic
+// helpers such as [QueryAll] and [QueryOne] to work seamlessly both outside and
+// inside stateful HTTP sessions and MVCC transactions.
+type Querier interface {
+	Query(ctx context.Context, query string, opts ...QueryOption) (*Rows, error)
+}
+
 // RowFunc converts the current row of [*Rows] into a value of type T.
 type RowFunc[T any] func(rows *Rows) (T, error)
 
@@ -85,28 +92,29 @@ func CollectOneRow[T any](rows *Rows, fn RowFunc[T]) (T, error) {
 	return val, nil
 }
 
-// QueryAll executes query and scans every returned row into a strongly-typed
-// slice []T.
+// QueryAll executes query on q ([*Client], [*Session], or [*Tx]) and scans
+// every returned row into a strongly-typed slice []T.
 //
 // If T is a Go struct (other than scalar value types such as [time.Time],
 // [Decimal], [BigInt], [Date], [Null], or any [database/sql.Scanner]), columns
 // are matched by `cdb:"..."` / `db:"..."` tags or field names. Otherwise, T is
 // scanned from a single-column result.
-func QueryAll[T any](ctx context.Context, client *Client, query string, opts ...QueryOption) ([]T, error) {
-	rows, err := client.Query(ctx, query, opts...)
+func QueryAll[T any](ctx context.Context, q Querier, query string, opts ...QueryOption) ([]T, error) {
+	rows, err := q.Query(ctx, query, opts...)
 	if err != nil {
 		return nil, err
 	}
 	return CollectRows(rows, defaultRowFunc[T]())
 }
 
-// QueryOne executes query and scans exactly one row into T.
+// QueryOne executes query on q ([*Client], [*Session], or [*Tx]) and scans
+// exactly one row into T.
 //
 // Returns [ErrNoRows] if the query returns zero rows, or [ErrTooManyRows] if
 // the query returns more than one row.
-func QueryOne[T any](ctx context.Context, client *Client, query string, opts ...QueryOption) (T, error) {
+func QueryOne[T any](ctx context.Context, q Querier, query string, opts ...QueryOption) (T, error) {
 	var zero T
-	rows, err := client.Query(ctx, query, opts...)
+	rows, err := q.Query(ctx, query, opts...)
 	if err != nil {
 		return zero, err
 	}

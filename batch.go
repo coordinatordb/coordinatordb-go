@@ -33,6 +33,7 @@ import (
 //	}
 type Batch struct {
 	client  *Client
+	session *Session // optional stateful HTTP session binding
 	ctx     context.Context
 	cfg     batchConfig
 	query   string
@@ -51,7 +52,7 @@ type Batch struct {
 	rowBuf   []byte
 }
 
-func newBatch(ctx context.Context, client *Client, insertSQL string, opts ...BatchOption) (*Batch, error) {
+func newBatch(ctx context.Context, client *Client, session *Session, insertSQL string, opts ...BatchOption) (*Batch, error) {
 	cfg := applyBatchOptions(opts)
 	if cfg.format != FormatSQLValues && cfg.format != FormatTSV {
 		return nil, fmt.Errorf("coordinatordb: unsupported batch format %q (supported: FormatSQLValues, FormatTSV)", cfg.format)
@@ -64,6 +65,7 @@ func newBatch(ctx context.Context, client *Client, insertSQL string, opts ...Bat
 
 	return &Batch{
 		client:  client,
+		session: session,
 		ctx:     ctx,
 		cfg:     cfg,
 		query:   prefix,
@@ -223,19 +225,25 @@ func (b *Batch) ensureStreamLocked() error {
 	doneCh := make(chan error, 1)
 
 	db := b.cfg.database
-	if db == "" {
+	if db == "" && b.session == nil {
 		db = b.client.cfg.database
 	}
 
 	req := &InsertRequest{
 		Database: db,
 		Query:    b.query,
+		Headers:  b.cfg.headers,
 		Body:     pr,
 		Timeout:  b.cfg.timeout,
 	}
 
 	go func() {
-		err := b.client.transport.Insert(b.ctx, req)
+		var err error
+		if b.session != nil {
+			err = b.session.executeInsert(b.ctx, req)
+		} else {
+			err = b.client.transport.Insert(b.ctx, req)
+		}
 		_ = pr.Close()
 		doneCh <- err
 	}()
@@ -331,6 +339,13 @@ func formatTSVCellValue(v any) (string, bool, error) {
 	if v == nil {
 		return "", true, nil
 	}
+	if nv, ok := v.(nullableValue); ok {
+		inner, valid := nv.nullUnwrap()
+		if !valid {
+			return "", true, nil
+		}
+		return formatTSVCellValue(inner)
+	}
 	rv := reflect.ValueOf(v)
 	if rv.Kind() == reflect.Pointer && rv.IsNil() {
 		return "", true, nil
@@ -352,8 +367,8 @@ func formatTSVCellValue(v any) (string, bool, error) {
 	return s, false, nil
 }
 
-// normalizeBatchInsertSQL accepts "INSERT INTO tbl [(cols)] [VALUES | FORMAT ...]"
-// and produces a clean "INSERT INTO tbl [(cols)] FORMAT <fmt>" query prefix plus
+// normalizeBatchInsertSQL accepts "INSERT INTO tbl [(cols)] [SETTINGS ...] [VALUES | FORMAT ...]"
+// and produces a clean "INSERT INTO tbl [(cols)] [SETTINGS ...] FORMAT <fmt>" query prefix plus
 // any explicitly listed column names.
 func normalizeBatchInsertSQL(insertSQL string, format Format) (string, []string, error) {
 	trimmed := strings.TrimSpace(stripTrailingSemicolons(insertSQL))
@@ -375,38 +390,59 @@ func normalizeBatchInsertSQL(insertSQL string, format Format) (string, []string,
 	return trimmed + " FORMAT " + string(format), cols, nil
 }
 
-// extractInsertColumnList parses column names from "INSERT INTO [db.]tbl (c1, c2, ...)".
+// extractInsertColumnList parses column names from "INSERT INTO [db.]tbl (c1, c2, ...) [SETTINGS ...]".
+// It ignores parenthesized expressions after VALUES or SETTINGS.
 func extractInsertColumnList(sqlText string) []string {
 	n := len(sqlText)
-	// Find trailing parenthesized column list at the end of the INSERT prefix.
-	end := n - 1
-	for end >= 0 && isASCIIWhitespace(sqlText[end]) {
-		end--
-	}
-	if end < 0 || sqlText[end] != ')' {
+	i := skipWhitespaceAndComments(sqlText, 0, n)
+	kw := readSQLWord(sqlText, i, n)
+	if !strings.EqualFold(kw, "INSERT") {
 		return nil
 	}
+	i = skipWhitespaceAndComments(sqlText, i+len(kw), n)
+	if next := readSQLWord(sqlText, i, n); strings.EqualFold(next, "INTO") {
+		i = skipWhitespaceAndComments(sqlText, i+len(next), n)
+	}
+	// Skip optional TABLE keyword.
+	if next := readSQLWord(sqlText, i, n); strings.EqualFold(next, "TABLE") {
+		i = skipWhitespaceAndComments(sqlText, i+len(next), n)
+	}
+	// Skip table identifier (optionally qualified: db.tbl).
+	i = skipSQLIdentifier(sqlText, i, n)
+	i = skipWhitespaceAndComments(sqlText, i, n)
+	if i < n && sqlText[i] == '.' {
+		i = skipWhitespaceAndComments(sqlText, i+1, n)
+		i = skipSQLIdentifier(sqlText, i, n)
+		i = skipWhitespaceAndComments(sqlText, i, n)
+	}
+	if i >= n || sqlText[i] != '(' {
+		return nil
+	}
+	// Find matching ')'.
+	start := i
 	depth := 0
-	start := -1
-	for i := end; i >= 0; i-- {
-		switch sqlText[i] {
-		case ')':
+	end := -1
+	for j := start; j < n; j++ {
+		c := sqlText[j]
+		if c == '\'' || c == '"' || c == '`' {
+			j = skipQuoted(sqlText, j, n, c) - 1
+			continue
+		}
+		if c == '(' {
 			depth++
-		case '(':
+		} else if c == ')' {
 			depth--
 			if depth == 0 {
-				start = i
+				end = j
+				break
 			}
 		}
-		if start >= 0 {
-			break
-		}
 	}
-	if start < 0 {
+	if end < 0 {
 		return nil
 	}
 	inner := sqlText[start+1 : end]
-	parts := strings.Split(inner, ",")
+	parts := splitTopLevelCommas(inner)
 	cols := make([]string, 0, len(parts))
 	for _, p := range parts {
 		name := strings.TrimSpace(p)
@@ -416,6 +452,19 @@ func extractInsertColumnList(sqlText string) []string {
 		}
 	}
 	return cols
+}
+
+func skipSQLIdentifier(sqlText string, i, n int) int {
+	if i >= n {
+		return i
+	}
+	if sqlText[i] == '`' || sqlText[i] == '"' {
+		return skipQuoted(sqlText, i, n, sqlText[i])
+	}
+	for i < n && (isSQLWordPart(sqlText[i]) || sqlText[i] == '-') {
+		i++
+	}
+	return i
 }
 
 func readFieldValue(rv reflect.Value, index []int) any {

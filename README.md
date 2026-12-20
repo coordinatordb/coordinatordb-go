@@ -22,11 +22,12 @@ Official **Go client** and **`database/sql` driver** for **CoordinatorDB**, buil
 ## Highlights
 
 - **Zero runtime dependencies** — pure Go standard library (`net/http`, `database/sql/driver`, `crypto/tls`). Clean `go.mod`, fast builds, no transitive dependency bloat.
-- **IDE-first strongly-typed API** — typed `Options`, `Auth`, `TLSOptions`, `With...` query/batch options, `Format*` constants (all 19 CoordinatorDB formats), `ErrCode*` constants, and Go Generics (`QueryAll[T]`, `QueryOne[T]`, `CollectRows[T]`, `Null[T]`).
-- **O(1)-memory streaming reads & batch writes** — lazy TSV streaming over `bufio.Reader` (`tsv_with_column_names_and_types`), streaming `PrepareBatch` over `io.Pipe` to avoid `TOO_MANY_PARTS` on `MergeColumns` tables, and direct `Export` / `InsertReader` for Parquet, Arrow IPC, JSON Lines, CSV, XLSX, and more.
-- **Full CoordinatorDB type fidelity** — exact `Decimal` (including `Decimal(38, 10)`), `BigInt` (`Int128`–`UInt256`), `UInt64` up to `math.MaxUint64`, `UUID`, `Date`, `DateTime64` with time zones, `Array(T)` (including `[]float32` HNSW embeddings), `Map(K, V)`, `JSON`, `NaN`/`±Inf`, and lossless binary `[]byte`.
+- **IDE-first strongly-typed API** — typed `Options`, `Auth`, `TLSOptions` (with mTLS), `RetryPolicy`, `With...` query/batch/session/tx options, `Format*` constants (all 22 CoordinatorDB formats), `ErrCode*` constants with `.Name()` & `.Category()`, and Go Generics (`QueryAll[T]`, `QueryOne[T]`, `CollectRows[T]`, `Null[T]`) over `Querier` (`*Client`, `*Session`, `*Tx`).
+- **O(1)-memory streaming reads & batch writes** — lazy zero-copy TSV streaming over `bufio.Reader` (`tsv_with_column_names_and_types`), streaming `PrepareBatch` over `io.Pipe` to avoid `TOO_MANY_PARTS` on `MergeColumns` tables, and direct `Export` / `InsertReader` for Parquet, Arrow IPC, JSON Lines, CSV, XLSX, and more.
+- **Stateful HTTP sessions & interactive ACID transactions** — full server-side `session_id` support (`NewSession`, `BeginTx`, `Tx`, `database/sql` `BeginTx`) with MVCC Snapshot Isolation (`REPEATABLE READ`), read-your-own-writes, `SAVEPOINT`, `BEGIN READ ONLY`, `USE <db>`, `TEMP TABLE`, and `PREPARE`/`EXECUTE`.
+- **Full CoordinatorDB type fidelity** — exact `Decimal` (including `Decimal(38, 10)`), `BigInt` (`Int128`–`UInt256`), `UInt64` up to `math.MaxUint64`, `UUID`, `Date`, `DateTime64` with time zones, `IPv4`/`IPv6` (`netip.Addr`), `Array(T)` (including `[]float32` HNSW embeddings), `Map(K, V)`, `Tuple(...)`, `JSON` (struct or `map[string]any`), `NaN`/`±Inf`, and lossless binary `[]byte`.
 - **Standard `database/sql` driver included** — works seamlessly with `sql.Open("coordinatordb", dsn)`, `coordinatordb.OpenDB(opts)`, `stdlib.OpenDB(opts)`, `sqlx`, `goose`, and connection pooling.
-- **Extensible `Transport` interface** — wrap or replace `Options.Transport` for OpenTelemetry tracing, metrics, retries, mocks, or future wire protocols without breaking user code.
+- **Extensible `Transport` layer & shared client contract** — wrap the built-in HTTP transport via `Options.WrapTransport` or `NewHTTPTransport(opts)` for OpenTelemetry tracing, metrics, retries (`RetryPolicy`), or mocks. Language-neutral SDK contract & conformance vectors live in [`spec/CLIENT_CONTRACT.md`](spec/CLIENT_CONTRACT.md).
 
 ---
 
@@ -151,21 +152,34 @@ err = client.InsertReader(
 )
 ```
 
-## Atomic Transactions & Savepoints
+## Stateful HTTP Sessions & Interactive ACID Transactions
 
 ```go
+// Interactive MVCC transaction with read-your-own-writes and savepoints
 err := client.Tx(ctx, func(tx *coordinatordb.Tx) error {
 	if err := tx.Exec("INSERT INTO events VALUES (?, ?, ?)", 1, "purchase", coordinatordb.MustDecimal("49.50")); err != nil {
+		return err
+	}
+	// Read uncommitted writes inside the same transaction
+	cnt, err := coordinatordb.QueryOne[uint64](ctx, tx, "SELECT count() FROM events")
+	if err != nil {
 		return err
 	}
 	if err := tx.Savepoint("sp1"); err != nil {
 		return err
 	}
-	if err := tx.Exec("INSERT INTO audit_log VALUES (?, ?)", 1, "created"); err != nil {
+	if err := tx.Exec("INSERT INTO audit_log VALUES (?, ?)", cnt, "created"); err != nil {
 		return err
 	}
 	return tx.ReleaseSavepoint("sp1")
 })
+
+// Stateful session for USE <db>, TEMP TABLE, SET, and PREPARE / EXECUTE
+sess, err := client.NewSession(coordinatordb.WithSessionTimeout(60 * time.Second))
+if err != nil {
+	log.Fatal(err)
+}
+defer sess.Close(ctx)
 ```
 
 ## Structured Engine Error Matching
@@ -213,26 +227,30 @@ rows, err := db.QueryContext(ctx,
 ## DSN & Connection Options
 
 ```text
-coordinatordb://[user[:password]@]host[:port][/database][?key=value&...]
-http://[user[:password]@]host[:port][/database][?key=value&...]
-https://[user[:password]@]host[:port][/database][?key=value&...]
+coordinatordb://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+http://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
+https://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
 ```
 
 | `Options` Field | DSN Parameter | Default | Description |
 | --- | --- | --- | --- |
-| `Addr` | `host[:port]` | `127.0.0.1:24702` | Server address (or `http://` / `https://` URL). |
+| `Addr` / `Addrs` | `host[:port][,host2[:port2]]` | `127.0.0.1:24702` | Single endpoint or comma-separated cluster failover endpoints (sessions pin to their creating node). |
 | `Database` | `/database`, `database`, `db` | `default` | Default target database. |
 | `Auth.Username` | `user`, `username` | *(empty)* | HTTP Basic Auth username (`users.xml`). |
 | `Auth.Password` | `password` | *(empty)* | HTTP Basic Auth password. |
 | `TLS.Enabled` | `ssl`, `tls` | `false` (`true` for `https://`) | Enable HTTPS (defaults to port `443`). |
-| `TLS.CAFile` / `TLS.CAPEM` | `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle for private/self-signed proxies. |
-| `TLS.InsecureSkipVerify` | `sslVerify=false` | `false` | Skip TLS certificate verification (local dev only). |
+| `TLS.CAFile` / `TLS.CAPEM` | `ssl_ca`, `sslCa`, `tls_ca` | *(system roots)* | Custom PEM CA bundle for private/self-signed proxies. |
+| `TLS.ClientCertFile` / `TLS.ClientKeyFile` | `ssl_cert`, `ssl_key` | *(none)* | Optional mTLS client certificate and private key PEM files. |
+| `TLS.InsecureSkipVerify` | `ssl_verify=false` | `false` | Skip TLS certificate verification (local dev only). |
 | `ConnectTimeout` | `connect_timeout` | `10s` | TCP dial & TLS handshake timeout (Go duration or ms). |
 | `QueryTimeout` | `query_timeout`, `socketTimeout` | `0` *(unlimited)* | Default per-query timeout (Go duration or ms). |
-| `ReadOnly` | `read_only` | `false` | Execute via HTTP `GET` (`403 READ_ONLY` on writes). |
+| `SessionTimeout` | `session_timeout`, `sessionTimeout` | `60s` | Idle timeout for stateful HTTP sessions (Go duration or seconds). |
+| `ReadOnly` | `read_only` | `false` | Execute via HTTP `GET` (`403 READ_ONLY` on writes) and `BEGIN READ ONLY`. |
 | `PathPrefix` | `path_prefix` | *(empty)* | URL path prefix behind a reverse proxy (e.g. `/coordinatordb`). |
 | `ClientName` | `client_name` | `coordinatordb-go/<version>` | Custom `User-Agent` recorded in `system.client_connections`. |
-| `Transport` | — | HTTP/1.1 pool | Optional custom `Transport` for tracing, metrics, retries, or mocks. |
+| `Headers` | — | *(none)* | Extra static HTTP headers for reverse proxies / API gateways. |
+| `Retry` | — | *(disabled)* | Optional `RetryPolicy` for safe read-only GET queries and `Ping`. |
+| `Transport` / `WrapTransport` | — | HTTP/1.1 pool | Custom or wrapped `Transport` (use `NewHTTPTransport(opts)` to wrap default). |
 
 ---
 
@@ -251,9 +269,11 @@ https://[user[:password]@]host[:port][/database][?key=value&...]
 | `Date` / `Date32` | `coordinatordb.Date` (or `time.Time`) |
 | `DateTime` / `DateTime64(P[, tz])` | `time.Time` |
 | `UUID` | `coordinatordb.UUID` (or `string`) |
+| `IPv4` / `IPv6` | `netip.Addr` (or `string`) |
 | `Array(T)` | `[]T` (e.g. `[]float32` for HNSW vectors, `[]string`, `[]int64`) |
 | `Map(K, V)` | `map[K]V` |
-| `JSON` | `json.RawMessage`, `string`, or any Go struct |
+| `Tuple(...)` | Go struct or `[]any` |
+| `JSON` | `json.RawMessage`, `string`, `map[string]any`, or any Go struct |
 
 ---
 

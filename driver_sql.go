@@ -137,18 +137,24 @@ func (c *sqlConn) IsValid() bool {
 	return !c.closed && !c.client.closed.Load()
 }
 
-func (c *sqlConn) ResetSession(_ context.Context) error {
+func (c *sqlConn) ResetSession(ctx context.Context) error {
 	if c.closed || c.client.closed.Load() {
 		return driver.ErrBadConn
 	}
+	if c.activeTx != nil {
+		_ = c.activeTx.Rollback()
+		c.activeTx = nil
+	}
 	c.database = c.client.cfg.database
-	c.activeTx = nil
 	return nil
 }
 
 func (c *sqlConn) Close() error {
+	if c.activeTx != nil {
+		_ = c.activeTx.Rollback()
+		c.activeTx = nil
+	}
 	c.closed = true
-	c.activeTx = nil
 	return nil
 }
 
@@ -172,22 +178,41 @@ func (c *sqlConn) Begin() (driver.Tx, error) {
 }
 
 func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if c.closed {
+	if c.closed || c.client.closed.Load() {
 		return nil, driver.ErrBadConn
 	}
 	if c.activeTx != nil {
 		return nil, errors.New("coordinatordb: nested transactions are not supported; use SAVEPOINT instead")
 	}
-	tx := &sqlTx{
+
+	// CoordinatorDB provides MVCC Snapshot Isolation (REPEATABLE READ).
+	switch sql.IsolationLevel(opts.Isolation) {
+	case sql.LevelDefault, sql.LevelRepeatableRead, sql.LevelSnapshot:
+		// supported
+	default:
+		return nil, fmt.Errorf("coordinatordb: unsupported transaction isolation level %s (CoordinatorDB supports MVCC Snapshot Isolation / RepeatableRead)", sql.IsolationLevel(opts.Isolation))
+	}
+
+	txOpts := []TxOption{WithTxDatabase(c.database)}
+	if opts.ReadOnly {
+		txOpts = append(txOpts, WithTxReadOnly())
+	}
+
+	tx, err := c.client.BeginTx(ctx, txOpts...)
+	if err != nil {
+		return nil, err
+	}
+	stx := &sqlTx{
 		conn:     c,
 		ctx:      ctx,
-		readOnly: opts.ReadOnly,
+		tx:       tx,
+		readOnly: opts.ReadOnly || c.client.cfg.readOnly,
 	}
-	c.activeTx = tx
-	return tx, nil
+	c.activeTx = stx
+	return stx, nil
 }
 
-func (c *sqlConn) CheckNamedValue(nv *driver.NamedValue) error {
+func (c *sqlConn) CheckNamedValue(_ *driver.NamedValue) error {
 	// Accept all native CoordinatorDB types, pointers, slices, Valuers, and stdlib scalars.
 	return nil
 }
@@ -196,6 +221,29 @@ func (c *sqlConn) ExecContext(ctx context.Context, query string, args []driver.N
 	if c.closed {
 		return nil, driver.ErrBadConn
 	}
+
+	if c.activeTx != nil {
+		if c.activeTx.readOnly && !isTransactionBoundary(query) {
+			return nil, &Error{
+				Code:       ErrCodeReadOnly,
+				Name:       "READ_ONLY",
+				Message:    "Cannot execute write statement inside read-only transaction",
+				HTTPStatus: 403,
+			}
+		}
+		opts, boundSQL, err := c.buildQueryOpts(query, args, false)
+		if err != nil {
+			return nil, err
+		}
+		if err := c.activeTx.tx.ExecContext(ctx, boundSQL, opts...); err != nil {
+			return nil, err
+		}
+		if dbName, ok := parseUseDatabase(boundSQL); ok {
+			c.database = dbName
+		}
+		return driver.RowsAffected(0), nil
+	}
+
 	if dbName, ok := parseUseDatabase(query); ok {
 		if err := c.client.Exec(ctx, "SELECT 1", WithDatabase(dbName), WithReadOnly()); err != nil {
 			return nil, err
@@ -204,29 +252,10 @@ func (c *sqlConn) ExecContext(ctx context.Context, query string, args []driver.N
 		return driver.RowsAffected(0), nil
 	}
 
-	opts, boundSQL, err := c.buildQueryOpts(query, args)
+	opts, boundSQL, err := c.buildQueryOpts(query, args, true)
 	if err != nil {
 		return nil, err
 	}
-
-	if c.activeTx != nil {
-		if c.activeTx.readOnly {
-			return nil, &Error{
-				Code:       ErrCodeReadOnly,
-				Name:       "READ_ONLY",
-				Message:    "Cannot execute write statement inside read-only transaction",
-				HTTPStatus: 403,
-			}
-		}
-		if len(namedParamsFromArgs(args)) > 0 {
-			return nil, errors.New("coordinatordb: named parameters inside sql.Tx are not supported over HTTP; use positional '?' arguments")
-		}
-		if err := c.activeTx.tx.Exec(boundSQL); err != nil {
-			return nil, err
-		}
-		return driver.RowsAffected(0), nil
-	}
-
 	if err := c.client.Exec(ctx, boundSQL, opts...); err != nil {
 		return nil, err
 	}
@@ -237,18 +266,23 @@ func (c *sqlConn) QueryContext(ctx context.Context, query string, args []driver.
 	if c.closed {
 		return nil, driver.ErrBadConn
 	}
-	if c.activeTx != nil && c.activeTx.tx.Len() > 0 {
-		return nil, errors.New("coordinatordb: cannot execute SELECT inside a pending HTTP write transaction; commit first or query outside Tx")
+
+	if c.activeTx != nil {
+		opts, boundSQL, err := c.buildQueryOpts(query, args, false)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := c.activeTx.tx.Query(ctx, boundSQL, opts...)
+		if err != nil {
+			return nil, err
+		}
+		return &sqlRows{rows: rows}, nil
 	}
 
-	opts, boundSQL, err := c.buildQueryOpts(query, args)
+	opts, boundSQL, err := c.buildQueryOpts(query, args, true)
 	if err != nil {
 		return nil, err
 	}
-	if c.activeTx != nil && c.activeTx.readOnly {
-		opts = append(opts, WithReadOnly())
-	}
-
 	rows, err := c.client.Query(ctx, boundSQL, opts...)
 	if err != nil {
 		return nil, err
@@ -256,8 +290,11 @@ func (c *sqlConn) QueryContext(ctx context.Context, query string, args []driver.
 	return &sqlRows{rows: rows}, nil
 }
 
-func (c *sqlConn) buildQueryOpts(query string, args []driver.NamedValue) ([]QueryOption, string, error) {
-	opts := []QueryOption{WithDatabase(c.database)}
+func (c *sqlConn) buildQueryOpts(query string, args []driver.NamedValue, includeDatabase bool) ([]QueryOption, string, error) {
+	var opts []QueryOption
+	if includeDatabase {
+		opts = append(opts, WithDatabase(c.database))
+	}
 	var positional []any
 	named := make(Params)
 	for _, nv := range args {
@@ -275,19 +312,6 @@ func (c *sqlConn) buildQueryOpts(query string, args []driver.NamedValue) ([]Quer
 		return nil, "", err
 	}
 	return opts, boundSQL, nil
-}
-
-func namedParamsFromArgs(args []driver.NamedValue) map[string]any {
-	var out map[string]any
-	for _, nv := range args {
-		if nv.Name != "" {
-			if out == nil {
-				out = make(map[string]any)
-			}
-			out[nv.Name] = nv.Value
-		}
-	}
-	return out
 }
 
 type sqlStmt struct {
@@ -352,7 +376,7 @@ func valuesToNamedValues(vals []driver.Value) []driver.NamedValue {
 type sqlTx struct {
 	conn     *sqlConn
 	ctx      context.Context
-	tx       Tx
+	tx       *Tx
 	readOnly bool
 	done     bool
 }
@@ -365,10 +389,7 @@ func (t *sqlTx) Commit() error {
 	}
 	t.done = true
 	t.conn.activeTx = nil
-	if t.tx.Len() == 0 {
-		return nil
-	}
-	return t.conn.client.Exec(t.ctx, t.tx.buildSQL(), WithDatabase(t.conn.database))
+	return t.tx.Commit(t.ctx)
 }
 
 func (t *sqlTx) Rollback() error {
@@ -377,8 +398,7 @@ func (t *sqlTx) Rollback() error {
 	}
 	t.done = true
 	t.conn.activeTx = nil
-	t.tx.stmts = nil
-	return nil
+	return t.tx.Rollback(context.Background())
 }
 
 type sqlRows struct {
@@ -388,6 +408,7 @@ type sqlRows struct {
 var (
 	_ driver.Rows                           = (*sqlRows)(nil)
 	_ driver.RowsColumnTypeDatabaseTypeName = (*sqlRows)(nil)
+	_ driver.RowsColumnTypeLength           = (*sqlRows)(nil)
 	_ driver.RowsColumnTypeNullable         = (*sqlRows)(nil)
 	_ driver.RowsColumnTypePrecisionScale   = (*sqlRows)(nil)
 	_ driver.RowsColumnTypeScanType         = (*sqlRows)(nil)
@@ -429,6 +450,17 @@ func (r *sqlRows) ColumnTypeDatabaseTypeName(index int) string {
 	return r.rows.colTypes[index].DatabaseType
 }
 
+func (r *sqlRows) ColumnTypeLength(index int) (length int64, ok bool) {
+	if index < 0 || index >= len(r.rows.colTypes) {
+		return 0, false
+	}
+	ct := r.rows.colTypes[index]
+	if strings.EqualFold(ct.BaseType, "FixedString") && ct.Precision > 0 {
+		return int64(ct.Precision), true
+	}
+	return 0, false
+}
+
 func (r *sqlRows) ColumnTypeNullable(index int) (nullable, ok bool) {
 	if index < 0 || index >= len(r.rows.colTypes) {
 		return false, false
@@ -441,7 +473,7 @@ func (r *sqlRows) ColumnTypePrecisionScale(index int) (precision, scale int64, o
 		return 0, 0, false
 	}
 	ct := r.rows.colTypes[index]
-	if ct.Precision == 0 && ct.Scale == 0 {
+	if !strings.EqualFold(ct.BaseType, "Decimal") || ct.Precision == 0 {
 		return 0, 0, false
 	}
 	return int64(ct.Precision), int64(ct.Scale), true

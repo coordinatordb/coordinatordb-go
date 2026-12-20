@@ -51,7 +51,8 @@ func TestBindPositionalAndLiterals(t *testing.T) {
 		t.Fatalf("unexpected bound SQL:\ngot:  %s\nwant: %s", bound, want)
 	}
 
-	// Verify special literals.
+	// Verify special literals, including Null[T] preserving rich types.
+	big128, _ := ParseBigInt("170141183460469231731687303715884105727")
 	cases := []struct {
 		val  any
 		want string
@@ -68,8 +69,14 @@ func TestBindPositionalAndLiterals(t *testing.T) {
 		{[]int64{1, 2, 3}, "[1, 2, 3]"},
 		{map[string]int64{"b": 2, "a": 1}, "map('a', 1, 'b', 2)"},
 		{MustDecimal("19.99"), "19.99"},
+		{MustDecimal("12345678901234567890.1234567890"), "CAST('12345678901234567890.1234567890' AS Decimal(30, 10))"},
 		{NullOf[string](), "NULL"},
 		{NewNull("ok"), "'ok'"},
+		{NewNull(MustDecimal("12345678901234567890.1234567890")), "CAST('12345678901234567890.1234567890' AS Decimal(30, 10))"},
+		{NewNull(big128), "to_int128('170141183460469231731687303715884105727')"},
+		{NewNull(MustUUID("550e8400-e29b-41d4-a716-446655440000")), "to_uuid('550e8400-e29b-41d4-a716-446655440000')"},
+		{NewNull(NewDate(2026, time.December, 19)), "to_date('2026-12-19')"},
+		{NewNull([]int64{1, 2}), "[1, 2]"},
 	}
 	for _, tc := range cases {
 		got, err := formatSQLLiteral(tc.val)
@@ -79,5 +86,37 @@ func TestBindPositionalAndLiterals(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("formatSQLLiteral(%#v) = %q, want %q", tc.val, got, tc.want)
 		}
+	}
+
+	// Verify HTTP param formatting for slices, maps, and Null[T].
+	paramCases := []struct {
+		val  any
+		want string
+	}{
+		{[]int64{1, 2, 3}, "[1,2,3]"},
+		{[]string{"a", "it's"}, `['a','it\'s']`},
+		{map[string]int64{"b": 2, "a": 1}, "{'a':1,'b':2}"},
+		{NewNull([]int64{10, 20}), "[10,20]"},
+		{NullOf[[]int64](), `\N`},
+		{math.NaN(), "nan"},
+		{math.Inf(1), "inf"},
+		{math.Inf(-1), "-inf"},
+	}
+	for _, tc := range paramCases {
+		got, err := formatHTTPParam(tc.val)
+		if err != nil {
+			t.Fatalf("formatHTTPParam(%#v) failed: %v", tc.val, err)
+		}
+		if got != tc.want {
+			t.Fatalf("formatHTTPParam(%#v) = %q, want %q", tc.val, got, tc.want)
+		}
+	}
+
+	// Verify extractInsertColumnList handles SETTINGS and does not misparse VALUES (...).
+	if cols := extractInsertColumnList("INSERT INTO db.events (id, kind) SETTINGS max_threads = 2"); len(cols) != 2 || cols[0] != "id" || cols[1] != "kind" {
+		t.Fatalf("unexpected cols with SETTINGS: %#v", cols)
+	}
+	if cols := extractInsertColumnList("INSERT INTO events VALUES (1, 2)"); len(cols) != 0 {
+		t.Fatalf("VALUES (...) must not be parsed as column list, got %#v", cols)
 	}
 }

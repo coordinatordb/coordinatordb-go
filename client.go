@@ -37,6 +37,12 @@ func Open(opts *Options) (*Client, error) {
 	if tr == nil {
 		tr = newHTTPTransport(cfg)
 	}
+	if opts.Retry != nil && opts.Retry.MaxRetries > 0 {
+		tr = NewRetryTransport(tr, *opts.Retry)
+	}
+	if opts.WrapTransport != nil {
+		tr = opts.WrapTransport(tr)
+	}
 	return &Client{
 		opts:      opts.Clone(),
 		cfg:       cfg,
@@ -95,7 +101,7 @@ func (c *Client) Exec(ctx context.Context, query string, opts ...QueryOption) er
 	if c.closed.Load() {
 		return ErrClosed
 	}
-	req, err := c.buildExecRequest(query, "", opts)
+	req, err := c.buildExecRequest(query, "", opts, false)
 	if err != nil {
 		return err
 	}
@@ -116,7 +122,11 @@ func (c *Client) Query(ctx context.Context, query string, opts ...QueryOption) (
 	if c.closed.Load() {
 		return nil, ErrClosed
 	}
-	req, err := c.buildExecRequest(query, FormatTSVWithNamesAndTypes, opts)
+	qCfg := applyQueryOptions(opts)
+	if qCfg.format != "" && qCfg.format != FormatTSVWithNamesAndTypes {
+		return nil, fmt.Errorf("coordinatordb: Query requires %s (got WithFormat(%q)); use Client.Export for other formats", FormatTSVWithNamesAndTypes, qCfg.format)
+	}
+	req, err := c.buildExecRequest(query, FormatTSVWithNamesAndTypes, opts, true)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +134,7 @@ func (c *Client) Query(ctx context.Context, query string, opts ...QueryOption) (
 	if err != nil {
 		return nil, err
 	}
-	return newRows(resp.Body)
+	return newRows(resp.Body, resp.ContentType)
 }
 
 // QueryRow executes a query expected to return at most one row.
@@ -152,7 +162,7 @@ func (c *Client) Export(ctx context.Context, query string, format Format, dst io
 	if dst == nil {
 		return 0, errors.New("coordinatordb: Export destination writer is nil")
 	}
-	req, err := c.buildExecRequest(query, format, opts)
+	req, err := c.buildExecRequest(query, format, opts, true)
 	if err != nil {
 		return 0, err
 	}
@@ -208,6 +218,7 @@ func (c *Client) InsertReader(ctx context.Context, insertSQL string, format Form
 		Database: db,
 		Query:    prefix,
 		Params:   params,
+		Headers:  qCfg.headers,
 		Body:     src,
 		Timeout:  qCfg.timeout,
 	})
@@ -230,32 +241,78 @@ func (c *Client) PrepareBatch(ctx context.Context, insertSQL string, opts ...Bat
 			HTTPStatus: 403,
 		}
 	}
-	return newBatch(ctx, c, insertSQL, opts...)
+	return newBatch(ctx, c, nil, insertSQL, opts...)
 }
 
-// Tx executes fn inside an atomic CoordinatorDB MVCC transaction.
+// NewSession opens a stateful server-side HTTP [*Session] that preserves
+// USE <database>, SET settings, temporary tables, PREPARE/EXECUTE, and
+// interactive transactions across sequential HTTP requests.
 //
-// Statements queued on the [*Tx] are executed together as a single
-// "BEGIN; ...; COMMIT;" HTTP POST request. If fn returns a non-nil error,
-// the transaction is not submitted and fn's error is returned unchanged.
-func (c *Client) Tx(ctx context.Context, fn func(tx *Tx) error, opts ...QueryOption) error {
+// Always call session.Close(ctx) when done.
+func (c *Client) NewSession(opts ...SessionOption) (*Session, error) {
+	if c.closed.Load() {
+		return nil, ErrClosed
+	}
+	return newSession(c, opts...)
+}
+
+// BeginTx starts an interactive CoordinatorDB MVCC Snapshot Isolation
+// transaction backed by a dedicated stateful HTTP session.
+//
+// Always call `defer tx.Rollback(ctx)` and finish with `tx.Commit(ctx)` so the
+// server-side HTTP session is closed cleanly.
+func (c *Client) BeginTx(ctx context.Context, opts ...TxOption) (*Tx, error) {
+	if c.closed.Load() {
+		return nil, ErrClosed
+	}
+	cfg := applyTxOptions(opts)
+	ro := c.cfg.readOnly
+	if cfg.readOnly != nil {
+		ro = *cfg.readOnly
+	}
+	var sessOpts []SessionOption
+	if cfg.database != "" {
+		sessOpts = append(sessOpts, WithSessionDatabase(cfg.database))
+	}
+	if cfg.sessionTimeout > 0 {
+		sessOpts = append(sessOpts, WithSessionTimeout(cfg.sessionTimeout))
+	}
+	if ro {
+		sessOpts = append(sessOpts, WithSessionReadOnly())
+	}
+	for k, v := range cfg.headers {
+		sessOpts = append(sessOpts, WithSessionHeader(k, v))
+	}
+	sess, err := newSession(c, sessOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return startTxOnSession(ctx, sess, true, ro, cfg.timeout, cfg.headers)
+}
+
+// Tx executes fn inside an interactive CoordinatorDB MVCC Snapshot Isolation
+// transaction backed by a stateful HTTP session.
+//
+// Inside fn you may run writes ([Tx.Exec], [Tx.ExecContext], [Tx.PrepareBatch]),
+// read-your-own-writes queries ([Tx.Query], [Tx.QueryRow], [QueryAll], [QueryOne]),
+// and savepoints ([Tx.Savepoint], [Tx.RollbackTo], [Tx.ReleaseSavepoint]).
+//
+// If fn returns nil, the transaction is committed. If fn returns a non-nil error
+// or panics, the transaction is rolled back and the server session is closed.
+func (c *Client) Tx(ctx context.Context, fn func(tx *Tx) error, opts ...TxOption) error {
 	if c.closed.Load() {
 		return ErrClosed
 	}
 	if fn == nil {
 		return errors.New("coordinatordb: Tx callback is nil")
 	}
-	tx := &Tx{}
-	if err := fn(tx); err != nil {
-		return err
-	}
-	if tx.Len() == 0 {
-		return nil
-	}
-	return c.Exec(ctx, tx.buildSQL(), opts...)
+	cfg := applyTxOptions(opts)
+	return runTxWithRetries(ctx, cfg, func() (*Tx, error) {
+		return c.BeginTx(ctx, opts...)
+	}, fn)
 }
 
-func (c *Client) buildExecRequest(query string, defaultFormat Format, opts []QueryOption) (*ExecuteRequest, error) {
+func (c *Client) buildExecRequest(query string, fixedFormat Format, opts []QueryOption, lockFormat bool) (*ExecuteRequest, error) {
 	qCfg := applyQueryOptions(opts)
 
 	boundSQL, err := bindPositional(query, qCfg.args)
@@ -263,9 +320,9 @@ func (c *Client) buildExecRequest(query string, defaultFormat Format, opts []Que
 		return nil, err
 	}
 
-	format := qCfg.format
-	if format == "" {
-		format = defaultFormat
+	format := fixedFormat
+	if !lockFormat && qCfg.format != "" {
+		format = qCfg.format
 	}
 	preparedSQL := prepareForFormat(boundSQL, format)
 
@@ -288,6 +345,7 @@ func (c *Client) buildExecRequest(query string, defaultFormat Format, opts []Que
 		Database: db,
 		SQL:      preparedSQL,
 		Params:   params,
+		Headers:  qCfg.headers,
 		ReadOnly: readOnly,
 		Timeout:  qCfg.timeout,
 	}, nil

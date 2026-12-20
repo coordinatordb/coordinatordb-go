@@ -20,6 +20,7 @@ const (
 	DefaultHTTPSPort      = 443
 	DefaultDatabase       = "default"
 	DefaultConnectTimeout = 10 * time.Second
+	DefaultSessionTimeout = 60 * time.Second
 )
 
 // Protocol selects the wire transport used by [Client].
@@ -39,8 +40,9 @@ type Auth struct {
 	Password string
 }
 
-// TLSOptions configures HTTPS / TLS verification when connecting to CoordinatorDB
-// through an HTTPS reverse proxy or TLS-enabled endpoint.
+// TLSOptions configures HTTPS / TLS verification and optional mTLS client
+// certificates when connecting to CoordinatorDB through an HTTPS reverse proxy
+// or TLS-enabled endpoint.
 type TLSOptions struct {
 	// Enabled forces HTTPS even when Addr does not include an "https://" scheme.
 	Enabled bool
@@ -51,8 +53,21 @@ type TLSOptions struct {
 	// CAPEM is an in-memory PEM-encoded CA certificate bundle.
 	CAPEM []byte
 
+	// ClientCertFile is the path to a PEM-encoded client certificate for mTLS.
+	ClientCertFile string
+
+	// ClientKeyFile is the path to a PEM-encoded client private key for mTLS.
+	ClientKeyFile string
+
+	// ClientCertPEM is an in-memory PEM-encoded client certificate for mTLS.
+	ClientCertPEM []byte
+
+	// ClientKeyPEM is an in-memory PEM-encoded client private key for mTLS.
+	ClientKeyPEM []byte
+
 	// InsecureSkipVerify disables TLS certificate verification.
-	// Use only for local development proxies.
+	// Use only for local development proxies. Does not by itself enable HTTPS
+	// when connecting over plain http://.
 	InsecureSkipVerify bool
 
 	// Config overrides the generated [*tls.Config] when non-nil.
@@ -64,9 +79,19 @@ type TLSOptions struct {
 // Using a struct literal gives full IDE autocomplete and inline documentation
 // for every connection parameter.
 type Options struct {
-	// Addr is the server address in "host:port", "host", "http://host:port", or
-	// "https://host:port" form. Defaults to "127.0.0.1:24702".
+	// Addr is the primary server address in "host:port", "host", "http://host:port",
+	// or "https://host:port" form. Defaults to "127.0.0.1:24702".
+	//
+	// Note: if Addr includes a URL path (e.g. "https://proxy.example.com/cdb"),
+	// it is treated as PathPrefix when PathPrefix is empty; use [ParseDSN] /
+	// [OpenDSN] when passing a "/database" DSN path.
 	Addr string
+
+	// Addrs specifies multiple CoordinatorDB cluster endpoints for automatic
+	// failover (e.g. []string{"node1:24702", "node2:24702", "node3:24702"}).
+	// When both Addr and Addrs are set, Addr is tried first unless already in Addrs.
+	// Stateful HTTP sessions pin to the node that created them.
+	Addrs []string
 
 	// Protocol selects the underlying transport. Defaults to [ProtocolHTTP].
 	Protocol Protocol
@@ -77,7 +102,7 @@ type Options struct {
 	// Auth holds optional username/password credentials.
 	Auth Auth
 
-	// TLS configures HTTPS and custom CA verification.
+	// TLS configures HTTPS, custom CA verification, and optional mTLS.
 	TLS *TLSOptions
 
 	// ConnectTimeout bounds TCP dialing and TLS handshakes.
@@ -87,8 +112,13 @@ type Options struct {
 	// QueryTimeout is the default per-query timeout (0 means no timeout beyond ctx).
 	QueryTimeout time.Duration
 
-	// ReadOnly forces queries to execute over HTTP GET so CoordinatorDB enforces
-	// read-only execution (returning ErrCodeReadOnly on writes or DDL).
+	// SessionTimeout is the default server-side idle timeout for stateful HTTP
+	// sessions created by [Client.NewSession], [Client.BeginTx], [Client.Tx],
+	// and [database/sql.DB.BeginTx]. Defaults to [DefaultSessionTimeout] (60s).
+	SessionTimeout time.Duration
+
+	// ReadOnly forces queries to execute over HTTP GET (and transactions to use
+	// BEGIN READ ONLY) so CoordinatorDB enforces read-only execution.
 	ReadOnly bool
 
 	// PathPrefix is an optional URL path prefix when CoordinatorDB is mounted
@@ -98,6 +128,15 @@ type Options struct {
 	// ClientName customizes the User-Agent header recorded in system.client_connections.
 	// Defaults to "coordinatordb-go/<version>".
 	ClientName string
+
+	// Headers specifies extra HTTP headers sent on every request (for example
+	// reverse-proxy auth headers such as CF-Access-Client-Id or X-API-Key).
+	Headers map[string]string
+
+	// Retry optionally enables automatic retries with exponential backoff and
+	// jitter for safe/idempotent requests (Ping and ReadOnly GET queries) on
+	// retryable server errors or transient network failures.
+	Retry *RetryPolicy
 
 	// MaxIdleConns controls the HTTP connection pool's maximum idle connections.
 	// Defaults to 64.
@@ -112,31 +151,67 @@ type Options struct {
 	IdleConnTimeout time.Duration
 
 	// HTTPClient optionally supplies a custom [*http.Client] for the HTTP transport.
-	// When set, TLS/timeout/pool settings on Options are not applied to it.
+	// When set, TLS/timeout/pool/redirect settings on Options are not applied to it.
 	HTTPClient *http.Client
 
 	// Transport optionally supplies a custom [Transport] implementation (for
-	// instrumentation, retries, testing, or future wire protocols).
+	// mocks or alternative wire protocols).
 	Transport Transport
+
+	// WrapTransport optionally wraps the constructed [Transport] (either
+	// Options.Transport or the built-in HTTP transport) for middleware such as
+	// OpenTelemetry tracing, metrics, logging, or custom retry logic.
+	WrapTransport func(Transport) Transport
 }
 
-// Clone returns a deep copy of Options with defaults applied.
+// Clone returns a deep copy of Options.
 func (o *Options) Clone() *Options {
 	if o == nil {
 		return &Options{}
 	}
 	cp := *o
+	if o.Addrs != nil {
+		cp.Addrs = append([]string(nil), o.Addrs...)
+	}
 	if o.TLS != nil {
 		tlsCopy := *o.TLS
 		if o.TLS.CAPEM != nil {
 			tlsCopy.CAPEM = append([]byte(nil), o.TLS.CAPEM...)
+		}
+		if o.TLS.ClientCertPEM != nil {
+			tlsCopy.ClientCertPEM = append([]byte(nil), o.TLS.ClientCertPEM...)
+		}
+		if o.TLS.ClientKeyPEM != nil {
+			tlsCopy.ClientKeyPEM = append([]byte(nil), o.TLS.ClientKeyPEM...)
 		}
 		if o.TLS.Config != nil {
 			tlsCopy.Config = o.TLS.Config.Clone()
 		}
 		cp.TLS = &tlsCopy
 	}
+	if o.Headers != nil {
+		cp.Headers = make(map[string]string, len(o.Headers))
+		for k, v := range o.Headers {
+			cp.Headers[k] = v
+		}
+	}
+	if o.Retry != nil {
+		retryCopy := *o.Retry
+		cp.Retry = &retryCopy
+	}
 	return &cp
+}
+
+type endpointConfig struct {
+	scheme     string
+	host       string
+	port       int
+	pathPrefix string
+}
+
+func (e endpointConfig) baseURL() string {
+	hostPort := net.JoinHostPort(e.host, strconv.Itoa(e.port))
+	return e.scheme + "://" + hostPort + e.pathPrefix
 }
 
 // normalizedConfig is the validated, immutable internal representation of Options.
@@ -144,15 +219,18 @@ type normalizedConfig struct {
 	scheme          string
 	host            string
 	port            int
+	endpoints       []endpointConfig
 	database        string
 	username        string
 	password        string
 	tlsConfig       *tls.Config
 	connectTimeout  time.Duration
 	queryTimeout    time.Duration
+	sessionTimeout  time.Duration
 	readOnly        bool
 	pathPrefix      string
 	clientName      string
+	headers         map[string]string
 	maxIdleConns    int
 	maxConnsPerHost int
 	idleConnTimeout time.Duration
@@ -168,83 +246,60 @@ func (o *Options) normalize() (*normalizedConfig, error) {
 		return nil, fmt.Errorf("%w: unsupported protocol %q", ErrInvalidConfig, opts.Protocol)
 	}
 
-	addr := strings.TrimSpace(opts.Addr)
-	if addr == "" {
-		addr = fmt.Sprintf("%s:%d", DefaultHost, DefaultHTTPPort)
+	rawAddrs := make([]string, 0, len(opts.Addrs)+1)
+	if trimmed := strings.TrimSpace(opts.Addr); trimmed != "" {
+		rawAddrs = append(rawAddrs, trimmed)
+	}
+	for _, a := range opts.Addrs {
+		trimmed := strings.TrimSpace(a)
+		if trimmed == "" {
+			continue
+		}
+		dup := false
+		for _, existing := range rawAddrs {
+			if existing == trimmed {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			rawAddrs = append(rawAddrs, trimmed)
+		}
+	}
+	if len(rawAddrs) == 0 {
+		rawAddrs = []string{fmt.Sprintf("%s:%d", DefaultHost, DefaultHTTPPort)}
 	}
 
-	scheme := "http"
-	var host string
-	var port int
-	var pathPrefix string
+	forceHTTPS := opts.TLS != nil && (opts.TLS.Enabled ||
+		opts.TLS.CAFile != "" || len(opts.TLS.CAPEM) > 0 ||
+		opts.TLS.ClientCertFile != "" || len(opts.TLS.ClientCertPEM) > 0 ||
+		opts.TLS.ClientKeyFile != "" || len(opts.TLS.ClientKeyPEM) > 0 ||
+		opts.TLS.Config != nil)
 
-	if strings.Contains(addr, "://") {
-		u, err := url.Parse(addr)
+	endpoints := make([]endpointConfig, 0, len(rawAddrs))
+	anyHTTPS := forceHTTPS
+	for _, addr := range rawAddrs {
+		ep, userFromAddr, passFromAddr, err := parseEndpointAddr(addr, forceHTTPS, opts.PathPrefix)
 		if err != nil {
-			return nil, fmt.Errorf("%w: invalid Addr %q: %v", ErrInvalidConfig, addr, err)
+			return nil, err
 		}
-		switch strings.ToLower(u.Scheme) {
-		case "http", "coordinatordb", "coordinatordb+http":
-			scheme = "http"
-		case "https", "coordinatordb+https":
-			scheme = "https"
-		default:
-			return nil, fmt.Errorf("%w: unsupported Addr scheme %q", ErrInvalidConfig, u.Scheme)
+		if opts.Auth.Username == "" && userFromAddr != "" {
+			opts.Auth.Username = userFromAddr
 		}
-		host = u.Hostname()
-		if p := u.Port(); p != "" {
-			parsed, err := strconv.Atoi(p)
-			if err != nil || parsed <= 0 || parsed > 65535 {
-				return nil, fmt.Errorf("%w: invalid port %q", ErrInvalidConfig, p)
-			}
-			port = parsed
+		if opts.Auth.Password == "" && passFromAddr != "" {
+			opts.Auth.Password = passFromAddr
 		}
-		if u.User != nil {
-			if opts.Auth.Username == "" {
-				opts.Auth.Username = u.User.Username()
-			}
-			if opts.Auth.Password == "" {
-				if pw, ok := u.User.Password(); ok {
-					opts.Auth.Password = pw
-				}
-			}
+		if ep.scheme == "https" {
+			anyHTTPS = true
 		}
-		if u.Path != "" && u.Path != "/" {
-			pathPrefix = u.Path
-		}
-	} else {
-		h, p, err := splitHostPortDefault(addr)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid Addr %q: %v", ErrInvalidConfig, addr, err)
-		}
-		host = h
-		port = p
+		endpoints = append(endpoints, ep)
 	}
-
-	if opts.TLS != nil && (opts.TLS.Enabled || opts.TLS.CAFile != "" || len(opts.TLS.CAPEM) > 0 || opts.TLS.Config != nil || opts.TLS.InsecureSkipVerify) {
-		scheme = "https"
-	}
-
-	if host == "" {
-		host = DefaultHost
-	}
-	if port == 0 {
-		if scheme == "https" {
-			port = DefaultHTTPSPort
-		} else {
-			port = DefaultHTTPPort
-		}
-	}
+	primary := endpoints[0]
 
 	database := strings.TrimSpace(opts.Database)
 	if database == "" {
 		database = DefaultDatabase
 	}
-
-	if opts.PathPrefix != "" {
-		pathPrefix = opts.PathPrefix
-	}
-	pathPrefix = normalizePathPrefix(pathPrefix)
 
 	connectTimeout := opts.ConnectTimeout
 	if connectTimeout == 0 {
@@ -255,6 +310,13 @@ func (o *Options) normalize() (*normalizedConfig, error) {
 
 	if opts.QueryTimeout < 0 {
 		return nil, fmt.Errorf("%w: QueryTimeout must be >= 0", ErrInvalidConfig)
+	}
+
+	sessionTimeout := opts.SessionTimeout
+	if sessionTimeout == 0 {
+		sessionTimeout = DefaultSessionTimeout
+	} else if sessionTimeout < time.Second {
+		return nil, fmt.Errorf("%w: SessionTimeout must be >= 1s (got %v)", ErrInvalidConfig, sessionTimeout)
 	}
 
 	clientName := strings.TrimSpace(opts.ClientName)
@@ -273,7 +335,7 @@ func (o *Options) normalize() (*normalizedConfig, error) {
 	}
 
 	var tlsCfg *tls.Config
-	if scheme == "https" && opts.HTTPClient == nil {
+	if anyHTTPS && opts.HTTPClient == nil {
 		var err error
 		tlsCfg, err = buildTLSConfig(opts.TLS)
 		if err != nil {
@@ -282,23 +344,98 @@ func (o *Options) normalize() (*normalizedConfig, error) {
 	}
 
 	return &normalizedConfig{
-		scheme:          scheme,
-		host:            host,
-		port:            port,
+		scheme:          primary.scheme,
+		host:            primary.host,
+		port:            primary.port,
+		endpoints:       endpoints,
 		database:        database,
 		username:        opts.Auth.Username,
 		password:        opts.Auth.Password,
 		tlsConfig:       tlsCfg,
 		connectTimeout:  connectTimeout,
 		queryTimeout:    opts.QueryTimeout,
+		sessionTimeout:  sessionTimeout,
 		readOnly:        opts.ReadOnly,
-		pathPrefix:      pathPrefix,
+		pathPrefix:      primary.pathPrefix,
 		clientName:      clientName,
+		headers:         opts.Headers,
 		maxIdleConns:    maxIdleConns,
 		maxConnsPerHost: opts.MaxConnsPerHost,
 		idleConnTimeout: idleConnTimeout,
 		httpClient:      opts.HTTPClient,
 	}, nil
+}
+
+func parseEndpointAddr(addr string, forceHTTPS bool, overridePathPrefix string) (endpointConfig, string, string, error) {
+	scheme := "http"
+	var host string
+	var port int
+	var pathPrefix string
+	var user, pass string
+
+	if strings.Contains(addr, "://") {
+		u, err := url.Parse(addr)
+		if err != nil {
+			return endpointConfig{}, "", "", fmt.Errorf("%w: invalid Addr %q: %v", ErrInvalidConfig, addr, err)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "coordinatordb", "coordinatordb+http":
+			scheme = "http"
+		case "https", "coordinatordb+https":
+			scheme = "https"
+		default:
+			return endpointConfig{}, "", "", fmt.Errorf("%w: unsupported Addr scheme %q", ErrInvalidConfig, u.Scheme)
+		}
+		host = u.Hostname()
+		if p := u.Port(); p != "" {
+			parsed, err := strconv.Atoi(p)
+			if err != nil || parsed <= 0 || parsed > 65535 {
+				return endpointConfig{}, "", "", fmt.Errorf("%w: invalid port %q", ErrInvalidConfig, p)
+			}
+			port = parsed
+		}
+		if u.User != nil {
+			user = u.User.Username()
+			if pw, ok := u.User.Password(); ok {
+				pass = pw
+			}
+		}
+		if u.Path != "" && u.Path != "/" {
+			pathPrefix = u.Path
+		}
+	} else {
+		h, p, err := splitHostPortDefault(addr)
+		if err != nil {
+			return endpointConfig{}, "", "", fmt.Errorf("%w: invalid Addr %q: %v", ErrInvalidConfig, addr, err)
+		}
+		host = h
+		port = p
+	}
+
+	if forceHTTPS {
+		scheme = "https"
+	}
+	if host == "" {
+		host = DefaultHost
+	}
+	if port == 0 {
+		if scheme == "https" {
+			port = DefaultHTTPSPort
+		} else {
+			port = DefaultHTTPPort
+		}
+	}
+	if overridePathPrefix != "" {
+		pathPrefix = overridePathPrefix
+	}
+	pathPrefix = normalizePathPrefix(pathPrefix)
+
+	return endpointConfig{
+		scheme:     scheme,
+		host:       host,
+		port:       port,
+		pathPrefix: pathPrefix,
+	}, user, pass, nil
 }
 
 func (c *normalizedConfig) baseURL() string {
@@ -338,6 +475,31 @@ func buildTLSConfig(opts *TLSOptions) (*tls.Config, error) {
 			}
 		}
 		cfg.RootCAs = pool
+	}
+
+	hasCertFile := opts.ClientCertFile != ""
+	hasKeyFile := opts.ClientKeyFile != ""
+	hasCertPEM := len(opts.ClientCertPEM) > 0
+	hasKeyPEM := len(opts.ClientKeyPEM) > 0
+	if hasCertFile != hasKeyFile {
+		return nil, fmt.Errorf("%w: TLS ClientCertFile and ClientKeyFile must both be set", ErrInvalidConfig)
+	}
+	if hasCertPEM != hasKeyPEM {
+		return nil, fmt.Errorf("%w: TLS ClientCertPEM and ClientKeyPEM must both be set", ErrInvalidConfig)
+	}
+	if hasCertFile {
+		cert, err := tls.LoadX509KeyPair(opts.ClientCertFile, opts.ClientKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("%w: failed to load TLS client certificate/key: %v", ErrInvalidConfig, err)
+		}
+		cfg.Certificates = append(cfg.Certificates, cert)
+	}
+	if hasCertPEM {
+		cert, err := tls.X509KeyPair(opts.ClientCertPEM, opts.ClientKeyPEM)
+		if err != nil {
+			return nil, fmt.Errorf("%w: failed to parse TLS ClientCertPEM/ClientKeyPEM: %v", ErrInvalidConfig, err)
+		}
+		cfg.Certificates = append(cfg.Certificates, cert)
 	}
 	return cfg, nil
 }
@@ -391,18 +553,21 @@ func normalizePathPrefix(prefix string) string {
 //	http://[user[:password]@]host[:port][/database][?key=value&...]
 //	https://[user[:password]@]host[:port][/database][?key=value&...]
 //
-// Supported query parameters:
+// Supported query parameters (matching spec/CLIENT_CONTRACT.md):
 //   - user, username
 //   - password
 //   - database, db
 //   - ssl, tls (true/false)
-//   - sslCa, tls_ca (path to PEM CA file)
-//   - sslVerify, ssl_verify (true/false)
-//   - connectTimeout, connect_timeout (Go duration like "5s" or milliseconds like "5000")
-//   - queryTimeout, query_timeout, socketTimeout (Go duration or milliseconds)
-//   - readOnly, read_only (true/false)
-//   - pathPrefix, path_prefix
-//   - clientName, client_name
+//   - ssl_ca, sslCa, tls_ca (path to PEM CA file)
+//   - ssl_cert, sslCert, tls_cert (path to mTLS client cert PEM file)
+//   - ssl_key, sslKey, tls_key (path to mTLS client private key PEM file)
+//   - ssl_verify, sslVerify (true/false)
+//   - connect_timeout, connectTimeout (Go duration like "5s" or milliseconds like "5000")
+//   - query_timeout, queryTimeout, socket_timeout, socketTimeout (Go duration or milliseconds)
+//   - session_timeout, sessionTimeout (Go duration like "60s" or positive integer seconds like "60")
+//   - read_only, readOnly (true/false)
+//   - path_prefix, pathPrefix
+//   - client_name, clientName
 func ParseDSN(dsn string) (*Options, error) {
 	trimmed := strings.TrimSpace(dsn)
 	if trimmed == "" {
@@ -412,7 +577,13 @@ func ParseDSN(dsn string) (*Options, error) {
 		trimmed = "coordinatordb://" + trimmed
 	}
 
-	u, err := url.Parse(trimmed)
+	// Support multi-host cluster DSNs: scheme://[user:pass@]host1[:p1],host2[:p2][/db][?q]
+	normalizedURL, extraHosts, err := extractMultiHostDSN(trimmed)
+	if err != nil {
+		return nil, err
+	}
+
+	u, err := url.Parse(normalizedURL)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid DSN: %v", ErrInvalidConfig, err)
 	}
@@ -442,8 +613,9 @@ func ParseDSN(dsn string) (*Options, error) {
 	}
 
 	opts := &Options{
-		Protocol: ProtocolHTTP,
-		Database: DefaultDatabase,
+		Protocol:       ProtocolHTTP,
+		Database:       DefaultDatabase,
+		SessionTimeout: DefaultSessionTimeout,
 	}
 
 	if u.User != nil {
@@ -486,8 +658,22 @@ func ParseDSN(dsn string) (*Options, error) {
 			tlsTouched = tlsTouched || b
 		case "sslca", "tls_ca", "ssl_ca":
 			tlsOpts.CAFile = val
-			tlsOpts.Enabled = true
-			tlsTouched = true
+			if val != "" {
+				tlsOpts.Enabled = true
+				tlsTouched = true
+			}
+		case "sslcert", "tls_cert", "ssl_cert":
+			tlsOpts.ClientCertFile = val
+			if val != "" {
+				tlsOpts.Enabled = true
+				tlsTouched = true
+			}
+		case "sslkey", "tls_key", "ssl_key":
+			tlsOpts.ClientKeyFile = val
+			if val != "" {
+				tlsOpts.Enabled = true
+				tlsTouched = true
+			}
 		case "sslverify", "ssl_verify":
 			b, err := parseBoolOption(rawKey, val)
 			if err != nil {
@@ -507,6 +693,12 @@ func ParseDSN(dsn string) (*Options, error) {
 				return nil, err
 			}
 			opts.QueryTimeout = d
+		case "sessiontimeout", "session_timeout":
+			d, err := parseSessionTimeoutOption(rawKey, val)
+			if err != nil {
+				return nil, err
+			}
+			opts.SessionTimeout = d
 		case "readonly", "read_only":
 			b, err := parseBoolOption(rawKey, val)
 			if err != nil {
@@ -539,11 +731,90 @@ func ParseDSN(dsn string) (*Options, error) {
 		addrScheme = "https"
 	}
 	opts.Addr = fmt.Sprintf("%s://%s", addrScheme, net.JoinHostPort(host, strconv.Itoa(port)))
+	if len(extraHosts) > 0 {
+		allAddrs := make([]string, 0, 1+len(extraHosts))
+		allAddrs = append(allAddrs, opts.Addr)
+		for _, rawHost := range extraHosts {
+			h, p, err := splitHostPortDefault(rawHost)
+			if err != nil || strings.TrimSpace(h) == "" {
+				return nil, fmt.Errorf("%w: invalid cluster host %q", ErrInvalidConfig, rawHost)
+			}
+			if p == 0 {
+				if tlsOpts.Enabled {
+					p = DefaultHTTPSPort
+				} else {
+					p = DefaultHTTPPort
+				}
+			}
+			allAddrs = append(allAddrs, fmt.Sprintf("%s://%s", addrScheme, net.JoinHostPort(h, strconv.Itoa(p))))
+		}
+		opts.Addrs = allAddrs
+	}
 
 	if _, err := opts.normalize(); err != nil {
 		return nil, err
 	}
 	return opts, nil
+}
+
+// extractMultiHostDSN splits a comma-separated host list in the authority portion
+// of a DSN (e.g. "coordinatordb://u:p@h1:24702,h2:24703/db?k=v") into a standard
+// single-host URL for net/url.Parse plus the remaining host[:port] tokens.
+func extractMultiHostDSN(raw string) (string, []string, error) {
+	schemeSep := strings.Index(raw, "://")
+	if schemeSep < 0 {
+		return raw, nil, nil
+	}
+	authStart := schemeSep + 3
+	authEnd := len(raw)
+	for i := authStart; i < len(raw); i++ {
+		if raw[i] == '/' || raw[i] == '?' || raw[i] == '#' {
+			authEnd = i
+			break
+		}
+	}
+	authority := raw[authStart:authEnd]
+	userPart := ""
+	hostPart := authority
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		userPart = authority[:at+1]
+		hostPart = authority[at+1:]
+	}
+	if !strings.Contains(hostPart, ",") {
+		return raw, nil, nil
+	}
+	hosts := splitHostList(hostPart)
+	if len(hosts) < 2 {
+		return raw, nil, nil
+	}
+	for _, h := range hosts {
+		if strings.TrimSpace(h) == "" {
+			return "", nil, fmt.Errorf("%w: empty host in multi-host DSN %q", ErrInvalidConfig, raw)
+		}
+	}
+	singleURL := raw[:authStart] + userPart + hosts[0] + raw[authEnd:]
+	return singleURL, hosts[1:], nil
+}
+
+func splitHostList(s string) []string {
+	var out []string
+	inBrackets := false
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			inBrackets = true
+		case ']':
+			inBrackets = false
+		case ',':
+			if !inBrackets {
+				out = append(out, strings.TrimSpace(s[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	out = append(out, strings.TrimSpace(s[start:]))
+	return out
 }
 
 func parseBoolOption(key, val string) (bool, error) {
@@ -575,6 +846,24 @@ func parseDurationOption(key, val string) (time.Duration, error) {
 	return d, nil
 }
 
+func parseSessionTimeoutOption(key, val string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return DefaultSessionTimeout, nil
+	}
+	if sec, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
+		if sec <= 0 {
+			return 0, fmt.Errorf("%w: %q must be > 0", ErrInvalidConfig, key)
+		}
+		return time.Duration(sec) * time.Second, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil || d < time.Second {
+		return 0, fmt.Errorf("%w: invalid session timeout for %q: %q (must be >= 1s)", ErrInvalidConfig, key, val)
+	}
+	return d, nil
+}
+
 // Params is a map of named SQL bind parameters sent to CoordinatorDB as
 // HTTP param_<name> query parameters (matching {name:Type}, :name, or @name).
 type Params map[string]any
@@ -588,6 +877,7 @@ type queryConfig struct {
 	database string
 	readOnly *bool
 	params   map[string]any
+	headers  map[string]string
 	args     []any
 	timeout  time.Duration
 	format   Format
@@ -654,6 +944,32 @@ func WithParams(params Params) QueryOption {
 	}
 }
 
+// WithHeader adds an extra HTTP header to a single request (for example
+// reverse-proxy auth headers or distributed tracing headers like traceparent).
+func WithHeader(key, value string) QueryOption {
+	return func(c *queryConfig) {
+		if c.headers == nil {
+			c.headers = make(map[string]string, 2)
+		}
+		c.headers[key] = value
+	}
+}
+
+// WithHeaders adds multiple extra HTTP headers to a single request.
+func WithHeaders(headers map[string]string) QueryOption {
+	return func(c *queryConfig) {
+		if len(headers) == 0 {
+			return
+		}
+		if c.headers == nil {
+			c.headers = make(map[string]string, len(headers))
+		}
+		for k, v := range headers {
+			c.headers[k] = v
+		}
+	}
+}
+
 // WithArgs binds positional ? placeholders safely as CoordinatorDB SQL literals.
 func WithArgs(args ...any) QueryOption {
 	return func(c *queryConfig) {
@@ -669,13 +985,16 @@ func WithTimeout(d time.Duration) QueryOption {
 }
 
 // WithFormat overrides the CoordinatorDB output format for raw streaming queries.
+// Note: [Client.Query] requires [FormatTSVWithNamesAndTypes]; use [Client.Export]
+// to stream other formats such as Parquet, Arrow, CSV, or JSON Lines.
 func WithFormat(format Format) QueryOption {
 	return func(c *queryConfig) {
 		c.format = format
 	}
 }
 
-// BatchOption configures a streaming [Batch] created via [Client.PrepareBatch].
+// BatchOption configures a streaming [Batch] created via [Client.PrepareBatch]
+// or [Session.PrepareBatch].
 type BatchOption func(*batchConfig)
 
 type batchConfig struct {
@@ -683,6 +1002,7 @@ type batchConfig struct {
 	batchSize int
 	timeout   time.Duration
 	format    Format
+	headers   map[string]string
 }
 
 func applyBatchOptions(opts []BatchOption) batchConfig {
@@ -726,6 +1046,179 @@ func WithBatchFormat(format Format) BatchOption {
 	return func(c *batchConfig) {
 		if format != "" {
 			c.format = format
+		}
+	}
+}
+
+// WithBatchHeader adds an extra HTTP header to batch INSERT requests.
+func WithBatchHeader(key, value string) BatchOption {
+	return func(c *batchConfig) {
+		if c.headers == nil {
+			c.headers = make(map[string]string, 2)
+		}
+		c.headers[key] = value
+	}
+}
+
+// SessionOption configures a stateful server-side HTTP [Session] created via
+// [Client.NewSession].
+type SessionOption func(*sessionConfig)
+
+type sessionConfig struct {
+	id       string
+	database string
+	timeout  time.Duration
+	readOnly *bool
+	headers  map[string]string
+}
+
+func applySessionOptions(opts []SessionOption) sessionConfig {
+	var cfg sessionConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+// WithSessionID sets an explicit session_id (1–128 ASCII chars from [A-Za-z0-9._-]).
+// When omitted, a cryptographically random UUIDv4 is generated automatically.
+func WithSessionID(id string) SessionOption {
+	return func(c *sessionConfig) {
+		c.id = id
+	}
+}
+
+// WithSessionDatabase sets the initial database for the session.
+func WithSessionDatabase(database string) SessionOption {
+	return func(c *sessionConfig) {
+		c.database = database
+	}
+}
+
+// WithSessionTimeout overrides the server-side idle timeout for this session.
+func WithSessionTimeout(d time.Duration) SessionOption {
+	return func(c *sessionConfig) {
+		c.timeout = d
+	}
+}
+
+// WithSessionReadOnly forces read-only execution for statements in this session.
+func WithSessionReadOnly() SessionOption {
+	return func(c *sessionConfig) {
+		v := true
+		c.readOnly = &v
+	}
+}
+
+// WithSessionHeader adds an extra HTTP header to all requests in this session.
+func WithSessionHeader(key, value string) SessionOption {
+	return func(c *sessionConfig) {
+		if c.headers == nil {
+			c.headers = make(map[string]string, 2)
+		}
+		c.headers[key] = value
+	}
+}
+
+// TxOption configures a transaction started with [Client.BeginTx], [Client.Tx],
+// or [Session.BeginTx].
+type TxOption func(*txConfig)
+
+type txConfig struct {
+	database            string
+	readOnly            *bool
+	sessionTimeout      time.Duration
+	timeout             time.Duration
+	headers             map[string]string
+	maxRetries          int
+	retryInitialBackoff time.Duration
+	retryMaxBackoff     time.Duration
+}
+
+func applyTxOptions(opts []TxOption) txConfig {
+	var cfg txConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+// WithTxDatabase overrides the target database for a transaction.
+func WithTxDatabase(database string) TxOption {
+	return func(c *txConfig) {
+		c.database = database
+	}
+}
+
+// WithTxReadOnly starts a read-only MVCC transaction ("BEGIN READ ONLY").
+func WithTxReadOnly() TxOption {
+	return func(c *txConfig) {
+		v := true
+		c.readOnly = &v
+	}
+}
+
+// WithTxReadWrite explicitly starts a read-write transaction ("BEGIN"),
+// overriding [Options.ReadOnly].
+func WithTxReadWrite() TxOption {
+	return func(c *txConfig) {
+		v := false
+		c.readOnly = &v
+	}
+}
+
+// WithTxSessionTimeout overrides the server-side idle timeout for the
+// transaction's HTTP session.
+func WithTxSessionTimeout(d time.Duration) TxOption {
+	return func(c *txConfig) {
+		c.sessionTimeout = d
+	}
+}
+
+// WithTxTimeout sets a default per-statement execution timeout within the transaction.
+func WithTxTimeout(d time.Duration) TxOption {
+	return func(c *txConfig) {
+		c.timeout = d
+	}
+}
+
+// WithTxHeader adds an extra HTTP header to all requests in the transaction.
+func WithTxHeader(key, value string) TxOption {
+	return func(c *txConfig) {
+		if c.headers == nil {
+			c.headers = make(map[string]string, 2)
+		}
+		c.headers[key] = value
+	}
+}
+
+// WithTxRetries automatically retries the entire [Client.Tx] or [Session.Tx]
+// callback from BEGIN when CoordinatorDB returns [ErrCodeTransactionConflict]
+// (MVCC snapshot write conflict), using exponential backoff with full jitter.
+//
+// Callbacks passed to Tx with retries enabled must be idempotent with respect
+// to external side effects.
+func WithTxRetries(maxRetries int) TxOption {
+	return func(c *txConfig) {
+		if maxRetries > 0 {
+			c.maxRetries = maxRetries
+		}
+	}
+}
+
+// WithTxRetryBackoff customizes the exponential backoff delays used by
+// [WithTxRetries]. Defaults to 50ms initial and 2s maximum.
+func WithTxRetryBackoff(initial, max time.Duration) TxOption {
+	return func(c *txConfig) {
+		if initial > 0 {
+			c.retryInitialBackoff = initial
+		}
+		if max > 0 {
+			c.retryMaxBackoff = max
 		}
 	}
 }

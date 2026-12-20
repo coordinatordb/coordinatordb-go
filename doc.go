@@ -7,8 +7,9 @@
 //   - Native Client ([Client]): idiomatic Go API with compile-time autocomplete,
 //     generic row collectors ([QueryAll], [QueryOne], [CollectRows]), O(1)-memory
 //     streaming rows ([Rows]), high-throughput streaming batch inserts ([Batch]),
-//     single-request atomic transactions ([Tx]), and direct streaming import/export
-//     across all 19 CoordinatorDB formats ([Client.Export], [Client.InsertReader]).
+//     stateful HTTP sessions ([Session]), interactive MVCC transactions ([Tx]),
+//     and direct streaming import/export across all 22 CoordinatorDB formats
+//     ([Client.Export], [Client.InsertReader]).
 //   - Standard library driver ([OpenDB], [Connector], and the
 //     github.com/coordinatordb/coordinatordb-go/stdlib package): full
 //     [database/sql] compatibility for sqlx, goose, GORM, and existing Go code.

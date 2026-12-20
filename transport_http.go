@@ -3,21 +3,49 @@ package coordinatordb
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const maxErrorBodyBytes = 64 * 1024
+const (
+	maxErrorBodyBytes   = 64 * 1024
+	headerInTransaction = "X-CoordinatorDB-In-Transaction"
+)
 
-// httpTransport implements [Transport] over CoordinatorDB's HTTP/1.1 SQL API.
+// NewHTTPTransport constructs the default CoordinatorDB HTTP/1.1 [Transport]
+// from strongly-typed [*Options].
+//
+// External callers can wrap the returned [Transport] with OpenTelemetry tracing,
+// metrics, logging, or retry middleware and pass it back via [Options.Transport]
+// (or use [Options.WrapTransport] directly).
+func NewHTTPTransport(opts *Options) (Transport, error) {
+	if opts == nil {
+		opts = &Options{}
+	}
+	cfg, err := opts.normalize()
+	if err != nil {
+		return nil, err
+	}
+	return newHTTPTransport(cfg), nil
+}
+
+// httpTransport implements [Transport] over CoordinatorDB's HTTP/1.1 SQL API
+// with multi-endpoint cluster failover and sticky stateful session pinning.
 type httpTransport struct {
 	cfg        *normalizedConfig
+	endpoints  []endpointConfig
+	activeIdx  atomic.Uint64
+	sessionPin sync.Map // map[string]int (sessionID -> endpoint index)
 	httpClient *http.Client
 	ownedPool  *http.Transport
 	authHeader string
@@ -50,6 +78,11 @@ func newHTTPTransport(cfg *normalizedConfig) *httpTransport {
 		}
 		client = &http.Client{
 			Transport: ownedPool,
+			// Never follow HTTP redirects automatically: avoids POST->GET conversion,
+			// streaming body failures, and credential/query leakage.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 
@@ -59,32 +92,71 @@ func newHTTPTransport(cfg *normalizedConfig) *httpTransport {
 		authHeader = "Basic " + base64.StdEncoding.EncodeToString([]byte(raw))
 	}
 
+	eps := cfg.endpoints
+	if len(eps) == 0 {
+		eps = []endpointConfig{{
+			scheme:     cfg.scheme,
+			host:       cfg.host,
+			port:       cfg.port,
+			pathPrefix: cfg.pathPrefix,
+		}}
+	}
+
 	return &httpTransport{
 		cfg:        cfg,
+		endpoints:  eps,
 		httpClient: client,
 		ownedPool:  ownedPool,
 		authHeader: authHeader,
 	}
 }
 
+func (t *httpTransport) currentEndpointIndex() int {
+	n := len(t.endpoints)
+	if n <= 1 {
+		return 0
+	}
+	return int(t.activeIdx.Load() % uint64(n))
+}
+
 func (t *httpTransport) Ping(ctx context.Context) error {
+	start := t.currentEndpointIndex()
+	var lastErr error
+	for offset := 0; offset < len(t.endpoints); offset++ {
+		idx := (start + offset) % len(t.endpoints)
+		err := t.pingEndpoint(ctx, t.endpoints[idx])
+		if err == nil {
+			if idx != start {
+				t.activeIdx.Store(uint64(idx))
+			}
+			return nil
+		}
+		lastErr = err
+		if offset+1 >= len(t.endpoints) || !shouldFailoverRead(ctx, err) {
+			return err
+		}
+	}
+	return lastErr
+}
+
+func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) error {
 	ctx, cancel := t.withEffectiveTimeout(ctx, 0)
 	defer cancel()
 
-	endpoint := t.cfg.baseURL() + "/ping"
+	endpoint := ep.baseURL() + "/ping"
 	if t.cfg.hasCredentials() {
-		endpoint = t.cfg.baseURL() + "/"
+		endpoint = ep.baseURL() + "/"
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return fmt.Errorf("coordinatordb: build ping request: %w", err)
 	}
-	t.applyHeaders(req)
+	t.applyHeaders(req, nil)
 
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("coordinatordb: ping %s: %w", t.cfg.baseURL(), err)
+		return fmt.Errorf("coordinatordb: ping %s: %w", ep.baseURL(), err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
@@ -99,15 +171,72 @@ func (t *httpTransport) Ping(ctx context.Context) error {
 }
 
 func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*ExecuteResponse, error) {
+	// Stateful sessions must stay pinned to the node that owns session_id.
+	if req.Session != nil && req.Session.ID != "" {
+		if pinned, ok := t.sessionPin.Load(req.Session.ID); ok {
+			return t.executeEndpoint(ctx, t.endpoints[pinned.(int)], req)
+		}
+		start := t.currentEndpointIndex()
+		var lastErr error
+		for offset := 0; offset < len(t.endpoints); offset++ {
+			idx := (start + offset) % len(t.endpoints)
+			resp, err := t.executeEndpoint(ctx, t.endpoints[idx], req)
+			if err == nil {
+				t.sessionPin.Store(req.Session.ID, idx)
+				if idx != start {
+					t.activeIdx.Store(uint64(idx))
+				}
+				return resp, nil
+			}
+			var cdbErr *Error
+			if errors.As(err, &cdbErr) && cdbErr.InTransaction != nil {
+				t.sessionPin.Store(req.Session.ID, idx)
+				return nil, err
+			}
+			lastErr = err
+			if req.Session.Check || offset+1 >= len(t.endpoints) || !shouldFailoverWrite(ctx, err) {
+				return nil, err
+			}
+		}
+		return nil, lastErr
+	}
+
+	start := t.currentEndpointIndex()
+	var lastErr error
+	for offset := 0; offset < len(t.endpoints); offset++ {
+		idx := (start + offset) % len(t.endpoints)
+		resp, err := t.executeEndpoint(ctx, t.endpoints[idx], req)
+		if err == nil {
+			if idx != start {
+				t.activeIdx.Store(uint64(idx))
+			}
+			return resp, nil
+		}
+		lastErr = err
+		if offset+1 >= len(t.endpoints) {
+			return nil, err
+		}
+		canFailover := shouldFailoverWrite(ctx, err)
+		if req.ReadOnly {
+			canFailover = shouldFailoverRead(ctx, err)
+		}
+		if !canFailover {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func (t *httpTransport) executeEndpoint(ctx context.Context, ep endpointConfig, req *ExecuteRequest) (*ExecuteResponse, error) {
 	ctx, cancel := t.withEffectiveTimeout(ctx, req.Timeout)
 
 	var httpReq *http.Request
 	var err error
 	if req.ReadOnly {
-		endpoint := t.buildQueryURL(req.Database, req.SQL, req.Params)
+		endpoint := t.buildQueryURL(ep, req.Database, req.SQL, req.Params, req.Session)
 		httpReq, err = http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	} else {
-		endpoint := t.buildQueryURL(req.Database, "", req.Params)
+		endpoint := t.buildQueryURL(ep, req.Database, "", req.Params, req.Session)
 		httpReq, err = http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(req.SQL))
 		if err == nil {
 			httpReq.Header.Set("Content-Type", "text/plain; charset=utf-8")
@@ -117,7 +246,7 @@ func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exec
 		cancel()
 		return nil, fmt.Errorf("coordinatordb: build HTTP request: %w", err)
 	}
-	t.applyHeaders(httpReq)
+	t.applyHeaders(httpReq, req.Headers)
 
 	resp, err := t.httpClient.Do(httpReq)
 	if err != nil {
@@ -125,16 +254,22 @@ func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exec
 		return nil, fmt.Errorf("coordinatordb: execute HTTP request: %w", err)
 	}
 
+	inTx := parseInTransactionHeader(resp.Header.Get(headerInTransaction))
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		_ = resp.Body.Close()
 		cancel()
-		return nil, parseServerError(resp.StatusCode, string(body))
+		srvErr := parseServerError(resp.StatusCode, string(body))
+		srvErr.InTransaction = inTx
+		return nil, srvErr
 	}
 
 	return &ExecuteResponse{
-		Body:        &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancel},
-		ContentType: resp.Header.Get("Content-Type"),
+		Body:          &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancel},
+		ContentType:   resp.Header.Get("Content-Type"),
+		StatusCode:    resp.StatusCode,
+		InTransaction: inTx,
 	}, nil
 }
 
@@ -142,17 +277,69 @@ func (t *httpTransport) Insert(ctx context.Context, req *InsertRequest) error {
 	ctx, cancel := t.withEffectiveTimeout(ctx, req.Timeout)
 	defer cancel()
 
-	endpoint := t.buildQueryURL(req.Database, req.Query, req.Params)
+	idx := t.currentEndpointIndex()
+	if req.Session != nil && req.Session.ID != "" {
+		if pinned, ok := t.sessionPin.Load(req.Session.ID); ok {
+			idx = pinned.(int)
+		} else {
+			t.sessionPin.Store(req.Session.ID, idx)
+		}
+	}
+	ep := t.endpoints[idx]
+
+	endpoint := t.buildQueryURL(ep, req.Database, req.Query, req.Params, req.Session)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, req.Body)
 	if err != nil {
 		return fmt.Errorf("coordinatordb: build INSERT HTTP request: %w", err)
 	}
-	t.applyHeaders(httpReq)
+	t.applyHeaders(httpReq, req.Headers)
 	httpReq.Header.Set("Content-Type", "application/octet-stream")
 
 	resp, err := t.httpClient.Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("coordinatordb: execute INSERT HTTP request: %w", err)
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
+		_ = resp.Body.Close()
+	}()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		srvErr := parseServerError(resp.StatusCode, string(body))
+		srvErr.InTransaction = parseInTransactionHeader(resp.Header.Get(headerInTransaction))
+		return srvErr
+	}
+	return nil
+}
+
+func (t *httpTransport) CloseSession(ctx context.Context, sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	idx := t.currentEndpointIndex()
+	if pinned, ok := t.sessionPin.LoadAndDelete(sessionID); ok {
+		idx = pinned.(int)
+	}
+	ep := t.endpoints[idx]
+
+	timeout := 5 * time.Second
+	if t.cfg.connectTimeout > 0 && t.cfg.connectTimeout < timeout {
+		timeout = t.cfg.connectTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	endpoint := ep.baseURL() + "/?session_id=" + url.QueryEscape(sessionID) + "&session_close=1"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("coordinatordb: build session close request: %w", err)
+	}
+	t.applyHeaders(httpReq, nil)
+
+	resp, err := t.httpClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("coordinatordb: close session %q: %w", sessionID, err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
@@ -173,9 +360,17 @@ func (t *httpTransport) Close() error {
 	return nil
 }
 
-func (t *httpTransport) applyHeaders(req *http.Request) {
-	req.Header.Set("User-Agent", t.cfg.clientName)
-	if t.authHeader != "" {
+func (t *httpTransport) applyHeaders(req *http.Request, extra map[string]string) {
+	for k, v := range t.cfg.headers {
+		req.Header.Set(k, v)
+	}
+	for k, v := range extra {
+		req.Header.Set(k, v)
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", t.cfg.clientName)
+	}
+	if t.authHeader != "" && req.Header.Get("Authorization") == "" {
 		req.Header.Set("Authorization", t.authHeader)
 	}
 }
@@ -191,28 +386,45 @@ func (t *httpTransport) withEffectiveTimeout(ctx context.Context, override time.
 	return context.WithTimeout(ctx, timeout)
 }
 
-func (t *httpTransport) buildQueryURL(database, query string, params map[string]string) string {
+func (t *httpTransport) buildQueryURL(ep endpointConfig, database, query string, params map[string]string, session *SessionOptions) string {
 	var sb strings.Builder
-	sb.WriteString(t.cfg.baseURL())
-	sb.WriteString("/?")
+	sb.WriteString(ep.baseURL())
+	sb.WriteByte('/')
 
 	first := true
 	appendKV := func(k, v string) {
-		if !first {
+		if first {
+			sb.WriteByte('?')
+			first = false
+		} else {
 			sb.WriteByte('&')
 		}
-		first = false
 		sb.WriteString(url.QueryEscape(k))
 		sb.WriteByte('=')
 		sb.WriteString(url.QueryEscape(v))
 	}
 
+	// On subsequent stateful session requests (session.Check == true), omit
+	// database when empty so server-side USE <db> persists across statements.
 	db := database
-	if db == "" {
+	if db == "" && (session == nil || !session.Check) {
 		db = t.cfg.database
 	}
 	if db != "" {
 		appendKV("database", db)
+	}
+	if session != nil && session.ID != "" {
+		appendKV("session_id", session.ID)
+		if session.Timeout > 0 {
+			sec := int64(session.Timeout / time.Second)
+			if sec < 1 {
+				sec = 1
+			}
+			appendKV("session_timeout", strconv.FormatInt(sec, 10))
+		}
+		if session.Check {
+			appendKV("session_check", "1")
+		}
 	}
 	if query != "" {
 		appendKV("query", query)
@@ -228,6 +440,72 @@ func (t *httpTransport) buildQueryURL(database, query string, params map[string]
 		}
 	}
 	return sb.String()
+}
+
+func shouldFailoverRead(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var cdbErr *Error
+	if errors.As(err, &cdbErr) {
+		switch cdbErr.Code {
+		case ErrCodeNotMetastoreLeader,
+			ErrCodeNoMetastoreQuorum,
+			ErrCodeShardFailoverInProgress,
+			ErrCodeTooManyConnections,
+			ErrCodeTooManyQueries:
+			return true
+		}
+		return cdbErr.HTTPStatus == http.StatusServiceUnavailable || cdbErr.HTTPStatus == http.StatusBadGateway
+	}
+	// Network / dial / connection reset errors on read-only queries can fail over safely.
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+func shouldFailoverWrite(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var cdbErr *Error
+	if errors.As(err, &cdbErr) {
+		switch cdbErr.Code {
+		case ErrCodeNotMetastoreLeader,
+			ErrCodeNoMetastoreQuorum,
+			ErrCodeShardFailoverInProgress:
+			return true
+		}
+		return false
+	}
+	// Only fail over writes when the TCP dial itself failed (request never reached the node).
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	return false
+}
+
+func parseInTransactionHeader(val string) *bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "1", "true":
+		v := true
+		return &v
+	case "0", "false":
+		v := false
+		return &v
+	default:
+		return nil
+	}
 }
 
 type cancelOnCloseReadCloser struct {

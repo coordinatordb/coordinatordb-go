@@ -3,36 +3,76 @@ package coordinatordb
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestClientMockHTTPFlows(t *testing.T) {
 	ctx := context.Background()
 
-	var lastMethod, lastQuery, lastBody, lastAuth, lastUA string
+	var mu sync.Mutex
+	var lastMethod, lastQuery, lastBody, lastAuth, lastUA, lastProxyHdr string
+	var sessionClosed bool
 	var requestCount atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestCount.Add(1)
+		b, _ := io.ReadAll(r.Body)
+
+		mu.Lock()
 		lastMethod = r.Method
 		lastQuery = r.URL.RawQuery
 		lastAuth = r.Header.Get("Authorization")
 		lastUA = r.Header.Get("User-Agent")
-		b, _ := io.ReadAll(r.Body)
+		lastProxyHdr = r.Header.Get("X-Proxy-Token")
 		lastBody = string(b)
+		if r.URL.Query().Get("session_close") == "1" {
+			sessionClosed = true
+		}
+		mu.Unlock()
 
 		if r.URL.Path == "/ping" || (r.Method == http.MethodGet && r.URL.Query().Get("query") == "") {
 			_, _ = w.Write([]byte("Ok.\n"))
 			return
 		}
-		if strings.Contains(lastBody, "FAIL_TABLE") {
+		if r.URL.Query().Get("session_close") == "1" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.URL.Query().Get("session_id") != "" {
+			upper := strings.ToUpper(strings.TrimSpace(string(b)))
+			if strings.HasPrefix(upper, "BEGIN") || strings.HasPrefix(upper, "INSERT") || strings.HasPrefix(upper, "SAVEPOINT") || strings.HasPrefix(upper, "RELEASE") {
+				w.Header().Set("X-CoordinatorDB-In-Transaction", "1")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if strings.HasPrefix(upper, "COMMIT") || strings.HasPrefix(upper, "ROLLBACK") {
+				w.Header().Set("X-CoordinatorDB-In-Transaction", "0")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("X-CoordinatorDB-In-Transaction", "1")
+			w.Header().Set("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present")
+			_, _ = w.Write([]byte("cnt\nUInt64\n1\n"))
+			return
+		}
+		if strings.Contains(string(b), "FAIL_TABLE") {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte("CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: Unknown table missing"))
 			return
@@ -41,10 +81,11 @@ func TestClientMockHTTPFlows(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		if strings.Contains(lastBody, "FORMAT json_lines") || strings.Contains(r.URL.Query().Get("query"), "FORMAT json_lines") {
+		if strings.Contains(string(b), "FORMAT json_lines") || strings.Contains(r.URL.Query().Get("query"), "FORMAT json_lines") {
 			_, _ = w.Write([]byte("{\"id\":1}\n{\"id\":2}\n"))
 			return
 		}
+		w.Header().Set("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present")
 		_, _ = w.Write([]byte("id\tkind\tamount\nUInt64\tString\tDecimal(12, 2)\n1\tpurchase\t19.99\n2\tsignup\t0.00\n"))
 	}))
 	defer srv.Close()
@@ -54,6 +95,7 @@ func TestClientMockHTTPFlows(t *testing.T) {
 		Database:   "shop",
 		Auth:       Auth{Username: "analyst", Password: "secret"},
 		ClientName: "test-agent/1.0",
+		Headers:    map[string]string{"X-Proxy-Token": "tok-123"},
 	})
 	if err != nil {
 		t.Fatalf("Open failed: %v", err)
@@ -64,8 +106,8 @@ func TestClientMockHTTPFlows(t *testing.T) {
 	if err := client.Ping(ctx); err != nil {
 		t.Fatalf("Ping failed: %v", err)
 	}
-	if lastAuth == "" || lastUA != "test-agent/1.0" {
-		t.Fatalf("unexpected headers: auth=%q ua=%q", lastAuth, lastUA)
+	if lastAuth == "" || lastUA != "test-agent/1.0" || lastProxyHdr != "tok-123" {
+		t.Fatalf("unexpected headers: auth=%q ua=%q proxy=%q", lastAuth, lastUA, lastProxyHdr)
 	}
 
 	// Generic QueryAll with WithReadOnly + WithParam
@@ -90,6 +132,11 @@ func TestClientMockHTTPFlows(t *testing.T) {
 	}
 	if len(events) != 2 || events[0].ID != 1 || events[0].Kind != "purchase" || events[0].Amount.String() != "19.99" {
 		t.Fatalf("unexpected events: %+v", events)
+	}
+
+	// Query rejects incompatible WithFormat
+	if _, err := client.Query(ctx, "SELECT 1", WithFormat(FormatJSONLines)); err == nil {
+		t.Fatalf("expected Query with FormatJSONLines to return an error")
 	}
 
 	// Structured engine error
@@ -124,10 +171,17 @@ func TestClientMockHTTPFlows(t *testing.T) {
 		t.Fatalf("expected 5 rows sent, got %d", batch.RowsSent())
 	}
 
-	// Atomic Tx
+	// Interactive stateful HTTP session Tx with read-your-own-writes
 	err = client.Tx(ctx, func(tx *Tx) error {
+		if !tx.InTransaction() {
+			t.Fatalf("expected tx.InTransaction() == true")
+		}
 		if err := tx.Exec("INSERT INTO events VALUES (?, ?, ?)", 10, "buy", MustDecimal("9.99")); err != nil {
 			return err
+		}
+		cnt, err := QueryOne[uint64](ctx, tx, "SELECT count() FROM events")
+		if err != nil || cnt != 1 {
+			return errors.New("expected read-your-own-writes count=1")
 		}
 		if err := tx.Savepoint("sp1"); err != nil {
 			return err
@@ -137,36 +191,193 @@ func TestClientMockHTTPFlows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Tx failed: %v", err)
 	}
-	if !strings.HasPrefix(lastBody, "BEGIN;\n") || !strings.HasSuffix(lastBody, "COMMIT;") {
-		t.Fatalf("unexpected Tx SQL body:\n%s", lastBody)
+	mu.Lock()
+	closed := sessionClosed
+	mu.Unlock()
+	if !closed {
+		t.Fatalf("expected Tx to close stateful server session via session_close=1")
 	}
+	_ = lastBody
 }
 
-func TestClientHTTPSCustomCA(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("Ok.\n"))
+func TestClientDisablesRedirects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/other", http.StatusFound)
 	}))
 	defer srv.Close()
 
-	caPEM := pem.EncodeToMemory(&pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: srv.Certificate().Raw,
+	client, err := Open(&Options{Addr: srv.URL})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer client.Close()
+
+	err = client.Ping(context.Background())
+	var cdbErr *Error
+	if !errors.As(err, &cdbErr) || cdbErr.HTTPStatus != http.StatusFound {
+		t.Fatalf("expected HTTP 302 error without following redirect, got %v", err)
+	}
+}
+
+func TestClientRetryPolicyOnlyRetriesSafeReads(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n < 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("CoordinatorDB::Exception [code=6003 name=TOO_MANY_QUERIES]: busy"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present")
+		_, _ = w.Write([]byte("n\nUInt8\n7\n"))
+	}))
+	defer srv.Close()
+
+	client, err := Open(&Options{
+		Addr: srv.URL,
+		Retry: &RetryPolicy{
+			MaxRetries:     3,
+			InitialBackoff: 5 * time.Millisecond,
+			MaxBackoff:     20 * time.Millisecond,
+		},
 	})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer client.Close()
+
+	// ReadOnly GET succeeds after 2 retries.
+	val, err := QueryOne[uint8](context.Background(), client, "SELECT 7", WithReadOnly())
+	if err != nil || val != 7 {
+		t.Fatalf("expected retry success val=7, got val=%d err=%v", val, err)
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts.Load())
+	}
+
+	// Mutating POST must NOT retry automatically.
+	attempts.Store(0)
+	err = client.Exec(context.Background(), "INSERT INTO t VALUES (1)")
+	if !errors.Is(err, ErrCodeTooManyQueries) {
+		t.Fatalf("expected ErrCodeTooManyQueries on POST, got %v", err)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected POST to execute once without retry, got %d", attempts.Load())
+	}
+}
+
+func TestClientQueryRowReusesKeepAliveConnection(t *testing.T) {
+	var newConns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present")
+		_, _ = w.Write([]byte("n\nUInt64\n42\n"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	client, err := Open(&Options{Addr: srv.URL})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer client.Close()
+
+	for i := 0; i < 5; i++ {
+		var n uint64
+		if err := client.QueryRow(context.Background(), "SELECT 42").Scan(&n); err != nil || n != 42 {
+			t.Fatalf("QueryRow %d failed: n=%d err=%v", i, n, err)
+		}
+	}
+	if newConns.Load() != 1 {
+		t.Fatalf("expected QueryRow to reuse 1 keep-alive connection across 5 calls, opened %d", newConns.Load())
+	}
+}
+
+func TestClientHTTPSCustomCAAndMTLS(t *testing.T) {
+	// Generate a self-signed CA + server cert + client cert for mTLS verification.
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	issue := func(serial int64, cn string, isServer bool) (tls.Certificate, []byte, []byte) {
+		k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+		}
+		if isServer {
+			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+			tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+		} else {
+			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &k.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("create cert %s: %v", cn, err)
+		}
+		keyDER, _ := x509.MarshalECPrivateKey(k)
+		cPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		kPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+		pair, err := tls.X509KeyPair(cPEM, kPEM)
+		if err != nil {
+			t.Fatalf("load keypair %s: %v", cn, err)
+		}
+		return pair, cPEM, kPEM
+	}
+
+	srvPair, _, _ := issue(2, "127.0.0.1", true)
+	_, cliCertPEM, cliKeyPEM := issue(3, "client-1", false)
+
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caPEM)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("Ok.\n"))
+	}))
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{srvPair},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    caPool,
+	}
+	srv.StartTLS()
+	defer srv.Close()
 
 	client, err := Open(&Options{
 		Addr: srv.URL,
 		TLS: &TLSOptions{
-			Enabled: true,
-			CAPEM:   caPEM,
+			Enabled:       true,
+			CAPEM:         caPEM,
+			ClientCertPEM: cliCertPEM,
+			ClientKeyPEM:  cliKeyPEM,
 		},
 	})
 	if err != nil {
-		t.Fatalf("Open HTTPS client failed: %v", err)
+		t.Fatalf("Open mTLS client failed: %v", err)
 	}
 	defer client.Close()
 
 	if err := client.Ping(context.Background()); err != nil {
-		t.Fatalf("HTTPS Ping with custom CA failed: %v", err)
+		t.Fatalf("mTLS Ping failed: %v", err)
 	}
 }
 
@@ -190,6 +401,11 @@ func (c *countingTransport) Insert(ctx context.Context, req *InsertRequest) erro
 	return c.inner.Insert(ctx, req)
 }
 
+func (c *countingTransport) CloseSession(ctx context.Context, sessionID string) error {
+	c.calls.Add(1)
+	return c.inner.CloseSession(ctx, sessionID)
+}
+
 func (c *countingTransport) Close() error {
 	return c.inner.Close()
 }
@@ -200,11 +416,12 @@ func TestCustomTransportExtensibility(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	baseCfg, err := (&Options{Addr: srv.URL}).normalize()
+	// 1. Exported NewHTTPTransport constructor
+	baseTr, err := NewHTTPTransport(&Options{Addr: srv.URL})
 	if err != nil {
-		t.Fatalf("normalize failed: %v", err)
+		t.Fatalf("NewHTTPTransport failed: %v", err)
 	}
-	wrapped := &countingTransport{inner: newHTTPTransport(baseCfg)}
+	wrapped := &countingTransport{inner: baseTr}
 
 	client, err := Open(&Options{
 		Addr:      srv.URL,
@@ -220,5 +437,231 @@ func TestCustomTransportExtensibility(t *testing.T) {
 	}
 	if wrapped.calls.Load() != 1 {
 		t.Fatalf("expected 1 transport call, got %d", wrapped.calls.Load())
+	}
+
+	// 2. Options.WrapTransport middleware hook
+	var wrapCalls atomic.Int32
+	client2, err := Open(&Options{
+		Addr: srv.URL,
+		WrapTransport: func(inner Transport) Transport {
+			ct := &countingTransport{inner: inner}
+			wrapCalls.Add(1)
+			return ct
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open with WrapTransport failed: %v", err)
+	}
+	defer client2.Close()
+	if err := client2.Ping(context.Background()); err != nil {
+		t.Fatalf("client2.Ping failed: %v", err)
+	}
+	if wrapCalls.Load() != 1 {
+		t.Fatalf("expected WrapTransport to be called once")
+	}
+}
+
+func TestSessionActiveStreamGuard(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("session_close") == "1" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("X-CoordinatorDB-In-Transaction", "0")
+		w.Header().Set("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present")
+		_, _ = w.Write([]byte("n\nUInt64\n1\n2\n"))
+	}))
+	defer srv.Close()
+
+	client, err := Open(&Options{Addr: srv.URL})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer client.Close()
+
+	sess, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	defer sess.Close(ctx)
+
+	rows, err := sess.Query(ctx, "SELECT number FROM numbers(2)")
+	if err != nil {
+		t.Fatalf("sess.Query failed: %v", err)
+	}
+	// While rows is open, another statement on the same session must return ErrSessionBusy.
+	if err := sess.Exec(ctx, "SELECT 1"); !errors.Is(err, ErrSessionBusy) {
+		t.Fatalf("expected ErrSessionBusy while Rows is open, got %v", err)
+	}
+	if _, err := sess.Query(ctx, "SELECT 1"); !errors.Is(err, ErrSessionBusy) {
+		t.Fatalf("expected ErrSessionBusy on concurrent Query, got %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("rows.Close failed: %v", err)
+	}
+	// Once closed, the session is free again.
+	if err := sess.Exec(ctx, "SELECT 1"); err != nil {
+		t.Fatalf("expected Exec to succeed after rows.Close(), got %v", err)
+	}
+}
+
+func TestTxRetriesOnConflict(t *testing.T) {
+	ctx := context.Background()
+	var commitAttempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("session_close") == "1" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		sql := strings.ToUpper(strings.TrimSpace(string(b)))
+		switch {
+		case strings.HasPrefix(sql, "BEGIN"):
+			w.Header().Set("X-CoordinatorDB-In-Transaction", "1")
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(sql, "COMMIT"):
+			if commitAttempts.Add(1) < 3 {
+				w.Header().Set("X-CoordinatorDB-In-Transaction", "0")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte("CoordinatorDB::Exception [code=1110 name=TRANSACTION_CONFLICT]: conflict"))
+				return
+			}
+			w.Header().Set("X-CoordinatorDB-In-Transaction", "0")
+			w.WriteHeader(http.StatusOK)
+		case strings.HasPrefix(sql, "ROLLBACK"):
+			w.Header().Set("X-CoordinatorDB-In-Transaction", "0")
+			w.WriteHeader(http.StatusOK)
+		case strings.Contains(sql, "NON_RETRYABLE"):
+			w.Header().Set("X-CoordinatorDB-In-Transaction", "1")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("CoordinatorDB::Exception [code=1002 name=UNKNOWN_TABLE]: nope"))
+		default:
+			w.Header().Set("X-CoordinatorDB-In-Transaction", "1")
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := Open(&Options{Addr: srv.URL})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer client.Close()
+
+	var runs atomic.Int32
+	err = client.Tx(ctx, func(tx *Tx) error {
+		runs.Add(1)
+		return tx.Exec("INSERT INTO accounts VALUES (1)")
+	}, WithTxRetries(3), WithTxRetryBackoff(2*time.Millisecond, 10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("expected Tx with retries to succeed, got %v", err)
+	}
+	if runs.Load() != 3 || commitAttempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts, got runs=%d commits=%d", runs.Load(), commitAttempts.Load())
+	}
+
+	// Non-conflict error must NOT retry.
+	runs.Store(0)
+	err = client.Tx(ctx, func(tx *Tx) error {
+		runs.Add(1)
+		return tx.Exec("INSERT INTO NON_RETRYABLE VALUES (1)")
+	}, WithTxRetries(3), WithTxRetryBackoff(2*time.Millisecond, 10*time.Millisecond))
+	if !errors.Is(err, ErrCodeUnknownTable) {
+		t.Fatalf("expected ErrCodeUnknownTable, got %v", err)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("expected non-conflict error to run once, got %d", runs.Load())
+	}
+}
+
+func TestMultiEndpointFailoverAndSessionPinning(t *testing.T) {
+	ctx := context.Background()
+
+	// Node 0: returns NOT_METASTORE_LEADER (5010)
+	var node0Hits atomic.Int32
+	node0 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		node0Hits.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("CoordinatorDB::Exception [code=5010 name=NOT_METASTORE_LEADER]: not leader"))
+	}))
+	defer node0.Close()
+
+	// Node 1: healthy leader node
+	var node1Hits atomic.Int32
+	var node1Closed atomic.Bool
+	node1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		node1Hits.Add(1)
+		if r.URL.Path == "/ping" {
+			_, _ = w.Write([]byte("Ok.\n"))
+			return
+		}
+		if r.URL.Query().Get("session_close") == "1" {
+			node1Closed.Store(true)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.URL.Query().Get("session_id") != "" {
+			b, _ := io.ReadAll(r.Body)
+			sql := strings.ToUpper(strings.TrimSpace(string(b)))
+			if strings.HasPrefix(sql, "COMMIT") || strings.HasPrefix(sql, "ROLLBACK") {
+				w.Header().Set("X-CoordinatorDB-In-Transaction", "0")
+			} else {
+				w.Header().Set("X-CoordinatorDB-In-Transaction", "1")
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Type", "text/tab-separated-values; charset=UTF-8; header=present")
+		_, _ = w.Write([]byte("ok\nUInt8\n1\n"))
+	}))
+	defer node1.Close()
+
+	// Dead port (dial failure) + follower node0 + healthy leader node1
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	client, err := Open(&Options{
+		Addrs: []string{
+			"http://" + deadAddr,
+			node0.URL,
+			node1.URL,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open multi-endpoint client failed: %v", err)
+	}
+	defer client.Close()
+
+	// 1. Ping fails over dead -> node0 (NOT_METASTORE_LEADER) -> node1 (OK)
+	if err := client.Ping(ctx); err != nil {
+		t.Fatalf("Ping failover failed: %v", err)
+	}
+	if node0Hits.Load() != 1 || node1Hits.Load() != 1 {
+		t.Fatalf("expected failover path node0=1 node1=1, got node0=%d node1=%d", node0Hits.Load(), node1Hits.Load())
+	}
+
+	// 2. Subsequent query stays sticky on node1 (no extra hits to node0)
+	v, err := QueryOne[uint8](ctx, client, "SELECT 1", WithReadOnly())
+	if err != nil || v != 1 {
+		t.Fatalf("sticky QueryOne failed: v=%d err=%v", v, err)
+	}
+	if node0Hits.Load() != 1 {
+		t.Fatalf("expected sticky routing on node1 without hitting node0 again, got node0=%d", node0Hits.Load())
+	}
+
+	// 3. Stateful Tx pins to node1 and sends session_close=1 to node1
+	err = client.Tx(ctx, func(tx *Tx) error {
+		return tx.Exec("INSERT INTO events VALUES (1)")
+	})
+	if err != nil {
+		t.Fatalf("Tx on failover cluster failed: %v", err)
+	}
+	if !node1Closed.Load() {
+		t.Fatalf("expected session_close=1 to be sent to pinned node1")
 	}
 }

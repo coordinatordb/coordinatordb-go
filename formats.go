@@ -1,9 +1,9 @@
 package coordinatordb
 
-// Format identifies one of CoordinatorDB's built-in input/output data formats.
+// Format identifies one of CoordinatorDB's 22 built-in input/output data formats.
 //
 // Use these typed constants with [Client.Export], [Client.InsertReader], and
-// [WithFormat] for full IDE autocomplete and compile-time safety.
+// [WithBatchFormat] for full IDE autocomplete and compile-time safety.
 type Format string
 
 const (
@@ -43,6 +43,9 @@ const (
 	// FormatArrowStream is streaming Apache Arrow IPC batch format.
 	FormatArrowStream Format = "arrow_stream"
 
+	// FormatBinaryRows is compact binary rows without headers (input only; requires explicit schema).
+	FormatBinaryRows Format = "binary_rows"
+
 	// FormatBinaryRowsWithNames is compact binary rows with a column-name header.
 	FormatBinaryRowsWithNames Format = "binary_rows_with_column_names"
 
@@ -61,14 +64,65 @@ const (
 	// FormatProtobuf is length-delimited Protocol Buffers messages.
 	FormatProtobuf Format = "protobuf"
 
+	// FormatRegexp parses lines using a regular expression pattern (input only).
+	FormatRegexp Format = "regexp"
+
 	// FormatXLSX is Microsoft Excel Open XML (.xlsx) workbook format.
 	FormatXLSX Format = "xlsx"
 
-	// FormatSQLValues is parenthesized SQL VALUES tuples used for streaming INSERTs.
+	// FormatSQLValues is parenthesized SQL VALUES tuples used for streaming INSERTs (input only).
 	FormatSQLValues Format = "sql_values"
 )
+
+// AllFormats returns all 22 built-in CoordinatorDB formats in canonical name order.
+func AllFormats() []Format {
+	return []Format{
+		FormatArrowFile,
+		FormatArrowStream,
+		FormatBinaryColumnBlocks,
+		FormatBinaryRows,
+		FormatBinaryRowsWithNames,
+		FormatBinaryRowsWithNamesAndTypes,
+		FormatCSV,
+		FormatCSVWithNames,
+		FormatCSVWithNamesAndTypes,
+		FormatJSONLines,
+		FormatMessagePack,
+		FormatNumPy,
+		FormatOneFieldPerLine,
+		FormatParquet,
+		FormatProtobuf,
+		FormatRegexp,
+		FormatSQLValues,
+		FormatTable,
+		FormatTSV,
+		FormatTSVWithNames,
+		FormatTSVWithNamesAndTypes,
+		FormatXLSX,
+	}
+}
 
 // String returns the CoordinatorDB SQL format name.
 func (f Format) String() string {
 	return string(f)
+}
+
+// IsInput reports whether CoordinatorDB accepts this format for INSERT / file input.
+func (f Format) IsInput() bool {
+	switch f {
+	case FormatTable, FormatOneFieldPerLine, "":
+		return false
+	default:
+		return true
+	}
+}
+
+// IsOutput reports whether CoordinatorDB can render query results in this format.
+func (f Format) IsOutput() bool {
+	switch f {
+	case FormatBinaryRows, FormatRegexp, FormatSQLValues, "":
+		return false
+	default:
+		return true
+	}
 }

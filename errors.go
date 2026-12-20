@@ -24,6 +24,11 @@ var (
 
 	// ErrInvalidConfig is returned when [Options] or a DSN string is malformed.
 	ErrInvalidConfig = errors.New("coordinatordb: invalid configuration")
+
+	// ErrSessionBusy is returned when a statement is issued on a stateful
+	// [*Session] or [*Tx] while an earlier streaming [*Rows] cursor on the same
+	// session has not been closed yet.
+	ErrSessionBusy = errors.New("coordinatordb: session has an open streaming query; close Rows before executing another statement")
 )
 
 // ErrorCode is a stable numeric CoordinatorDB engine error code as documented
@@ -221,6 +226,50 @@ type Error struct {
 
 	// HTTPStatus is the HTTP response status code (0 for non-HTTP transports).
 	HTTPStatus int
+
+	// InTransaction reports the server's X-CoordinatorDB-In-Transaction header
+	// value on stateful HTTP session responses (nil for stateless requests).
+	InTransaction *bool
+}
+
+// ErrorCategory identifies the broad class of a CoordinatorDB [ErrorCode]
+// based on its thousands digit (matching database/crates/coordinator-types/src/error_code.rs).
+type ErrorCategory string
+
+const (
+	ErrorCategoryUnknown       ErrorCategory = "unknown"
+	ErrorCategorySQL           ErrorCategory = "sql"
+	ErrorCategoryFormat        ErrorCategory = "format"
+	ErrorCategoryIO            ErrorCategory = "io"
+	ErrorCategoryConstraint    ErrorCategory = "constraint"
+	ErrorCategoryServer        ErrorCategory = "server"
+	ErrorCategoryResourceLimit ErrorCategory = "resource_limit"
+)
+
+// Category returns the [ErrorCategory] for this [ErrorCode].
+func (c ErrorCode) Category() ErrorCategory {
+	switch int(c) / 1000 {
+	case 1:
+		return ErrorCategorySQL
+	case 2:
+		return ErrorCategoryFormat
+	case 3:
+		return ErrorCategoryIO
+	case 4:
+		return ErrorCategoryConstraint
+	case 5:
+		return ErrorCategoryServer
+	case 6:
+		return ErrorCategoryResourceLimit
+	default:
+		return ErrorCategoryUnknown
+	}
+}
+
+// Name returns the symbolic uppercase CoordinatorDB error name (e.g. "UNKNOWN_TABLE"),
+// or "" if the code is not in the known registry.
+func (c ErrorCode) Name() string {
+	return errorCodeNames[c]
 }
 
 // Error implements the error interface.
@@ -248,6 +297,9 @@ func (e *Error) Error() string {
 //
 //	if errors.Is(err, coordinatordb.ErrCodeUnknownTable) { ... }
 func (c ErrorCode) Error() string {
+	if name := c.Name(); name != "" {
+		return fmt.Sprintf("coordinatordb: [%d %s]", int(c), name)
+	}
 	return fmt.Sprintf("coordinatordb: error code %d", int(c))
 }
 
@@ -320,4 +372,152 @@ func parseServerError(statusCode int, body string) *Error {
 		err.Message = fmt.Sprintf("HTTP status %d", statusCode)
 	}
 	return err
+}
+
+var errorCodeNames = map[ErrorCode]string{
+	1000: "SQL_ERROR",
+	1001: "SYNTAX_ERROR",
+	1002: "UNKNOWN_TABLE",
+	1003: "UNKNOWN_COLUMN",
+	1004: "UNKNOWN_DATABASE",
+	1005: "UNKNOWN_INDEX",
+	1006: "UNKNOWN_VIEW",
+	1008: "UNKNOWN_FUNCTION",
+	1010: "OBJECT_ALREADY_EXISTS",
+	1011: "AMBIGUOUS_COLUMN",
+	1012: "INVALID_ARGUMENT",
+	1013: "UNSUPPORTED_FEATURE",
+	1014: "INVALID_TRANSACTION_STATE",
+	1017: "READ_ONLY",
+	1018: "TYPE_MISMATCH",
+	1021: "STRING_TOO_LONG",
+	1025: "INCORRECT_DATA",
+	1026: "INCOMPLETE_INPUT",
+	1027: "COLUMN_COUNT_MISMATCH",
+	1028: "WRONG_ARGUMENT_COUNT",
+	1029: "FUNCTION_MISUSE",
+	1030: "UNKNOWN_WINDOW",
+	1031: "CIRCULAR_REFERENCE",
+	1032: "SQL_LIMIT_EXCEEDED",
+	1033: "INVALID_DEFINITION",
+	1035: "DEPENDENT_OBJECTS_EXIST",
+	1036: "DUPLICATE_COLUMN",
+	1037: "UNKNOWN_TYPE",
+	1038: "INVALID_TYPE_DEFINITION",
+	1039: "DATA_TYPE_CANNOT_BE_USED_IN_TABLES",
+	1040: "ILLEGAL_TYPE_OF_ARGUMENT",
+	1041: "NO_COMMON_TYPE",
+	1042: "CANNOT_CONVERT_TYPE",
+	1043: "CANNOT_PARSE_TEXT",
+	1044: "UNKNOWN_ELEMENT_OF_ENUM",
+	1045: "DECIMAL_OVERFLOW",
+	1046: "TOO_LARGE_STRING_SIZE",
+	1047: "ILLEGAL_DIVISION",
+	1048: "UNKNOWN_TIMEZONE",
+	1049: "SIZES_OF_ARRAYS_DONT_MATCH",
+	1050: "SUSPICIOUS_TYPE_FOR_LOW_CARDINALITY",
+	1051: "INCORRECT_RESULT_OF_SCALAR_SUBQUERY",
+	1052: "CANNOT_PARSE_NUMBER",
+	1053: "CANNOT_PARSE_BOOL",
+	1054: "CANNOT_PARSE_DATE",
+	1055: "CANNOT_PARSE_DATETIME",
+	1056: "CANNOT_PARSE_UUID",
+	1057: "CANNOT_PARSE_IPV4",
+	1058: "CANNOT_PARSE_IPV6",
+	1059: "CANNOT_READ_ARRAY_FROM_TEXT",
+	1060: "CANNOT_READ_MAP_FROM_TEXT",
+	1061: "CANNOT_PARSE_INPUT_ASSERTION_FAILED",
+	1062: "CANNOT_PARSE_QUOTED_STRING",
+	1063: "UNEXPECTED_DATA_AFTER_PARSED_VALUE",
+	1064: "ARGUMENT_OUT_OF_BOUND",
+	1065: "ATTEMPT_TO_READ_AFTER_EOF",
+	1066: "UNSUPPORTED_COLLATION_LOCALE",
+	1067: "BAD_COLLATION",
+	1068: "EXPECTED_ALL_OR_DISTINCT",
+	1069: "TOO_DEEP_RECURSION",
+	1070: "INVALID_LIMIT_EXPRESSION",
+	1071: "UNKNOWN_STORAGE",
+	1072: "UNKNOWN_INDEX_TYPE",
+	1073: "UNKNOWN_SETTING",
+	1074: "INVALID_SETTING_VALUE",
+	1075: "INVALID_ENGINE_ARGUMENTS",
+	1078: "TEXT_INDEX_NOT_SUPPORTED_BY_ENGINE",
+	1079: "UPDATE_DELETE_NOT_SUPPORTED_BY_ENGINE",
+	1085: "SORTING_KEY_NOT_SUPPORTED_BY_ENGINE",
+	1086: "COLUMN_TYPE_NOT_SUPPORTED_BY_ENGINE",
+	1088: "SORTING_KEY_ELEMENT_NOT_A_STORED_COLUMN",
+	1089: "DUPLICATE_SORTING_KEY_COLUMN",
+	1090: "PRIMARY_KEY_NOT_PREFIX_OF_SORTING_KEY",
+	1091: "TOO_MANY_PARTS",
+	1092: "ALTER_SETTINGS_NOT_SUPPORTED_BY_ENGINE",
+	1093: "READONLY_SETTING",
+	1094: "SETTING_CONSTRAINT_VIOLATION",
+	1095: "MERGES_STOPPED",
+	1096: "ALTER_OF_COLUMN_IS_FORBIDDEN",
+	1097: "CANNOT_UPDATE_COLUMN",
+	1098: "UNFINISHED",
+	1099: "MULTIPLE_ASSIGNMENTS_TO_COLUMN",
+	1100: "NOT_FOUND_COLUMN_IN_BLOCK",
+	1101: "NOT_AN_AGGREGATE",
+	1102: "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO",
+	1103: "TOO_LARGE_ARRAY_SIZE",
+	1104: "CANNOT_EXTRACT_TABLE_STRUCTURE",
+	1105: "CLUSTER_DOESNT_EXIST",
+	1106: "ACCESS_DENIED",
+	1107: "UNKNOWN_DICTIONARY",
+	1108: "CONCURRENT_DDL",
+	1109: "UNKNOWN_PROJECTION",
+	1110: "TRANSACTION_CONFLICT",
+	1111: "UNKNOWN_SAVEPOINT",
+	1112: "UNKNOWN_QUERY_PARAMETER",
+	1113: "INVALID_PARAMETER_COUNT",
+	1114: "PREPARED_STATEMENT_ALREADY_EXISTS",
+	1115: "UNKNOWN_PREPARED_STATEMENT",
+	1116: "GENERATED_ALWAYS_COLUMN",
+	1117: "SEQUENCE_EXHAUSTED",
+	1118: "TOO_MANY_GROUPING_SETS",
+	1119: "CONFLICT_TARGET_REQUIRED",
+	1120: "MATERIALIZED_VIEW_CYCLE",
+	1121: "TRIGGER_RECURSION_LIMIT",
+	1122: "PROCEDURE_RECURSION_LIMIT",
+	1123: "PROCEDURE_EXCEPTION",
+	1124: "NO_DATA_FOUND",
+	1125: "TOO_MANY_ROWS",
+	1126: "TOO_MANY_PARTITIONS",
+	1127: "PARTITIONING_NOT_SUPPORTED_BY_ENGINE",
+	1128: "UNKNOWN_PARTITION",
+	1129: "UNKNOWN_NODE",
+	1130: "NODE_ALREADY_EXISTS",
+	2000: "FORMAT_ERROR",
+	2001: "CHECKSUM_DOESNT_MATCH",
+	2002: "CANNOT_DECOMPRESS",
+	2003: "TOO_MANY_UNEXPECTED_DATA_PARTS",
+	3000: "IO_ERROR",
+	3002: "DATABASE_IN_USE",
+	3003: "OBJECT_STORAGE_ERROR",
+	3004: "OBJECT_STORAGE_READ_ONLY",
+	3005: "UNKNOWN_STORAGE_CONNECTION",
+	4000: "CONSTRAINT_VIOLATION",
+	4004: "CHECK_VIOLATION",
+	4005: "UNIQUE_VIOLATION",
+	4006: "FOREIGN_KEY_VIOLATION",
+	5000: "UNKNOWN_ERROR",
+	5001: "PROTOCOL_ERROR",
+	5002: "CONFIGURATION_ERROR",
+	5003: "RESPONSE_TOO_LARGE",
+	5004: "INTERNAL_ERROR",
+	5006: "REQUEST_TOO_LARGE",
+	5007: "AUTHENTICATION_REQUIRED",
+	5008: "AUTHENTICATION_FAILED",
+	5009: "NO_METASTORE_QUORUM",
+	5010: "NOT_METASTORE_LEADER",
+	5011: "SHARD_FAILOVER_IN_PROGRESS",
+	5012: "DISTRIBUTED_TX_OUTCOME_UNKNOWN",
+	6001: "QUERY_MEMORY_LIMIT_EXCEEDED",
+	6002: "SERVER_MEMORY_LIMIT_EXCEEDED",
+	6003: "TOO_MANY_QUERIES",
+	6004: "TOO_MANY_CONNECTIONS",
+	6005: "TIMEOUT_EXCEEDED",
+	6006: "TOO_MANY_RETRIES_TO_FETCH_PARTS",
+	6007: "QUERY_WAS_CANCELLED",
 }

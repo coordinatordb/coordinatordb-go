@@ -3,9 +3,11 @@ package coordinatordb
 import (
 	"database/sql/driver"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
+	"net/netip"
 	"reflect"
 	"sort"
 	"strconv"
@@ -13,7 +15,7 @@ import (
 	"time"
 )
 
-var resultKeywords = map[string]struct{}{
+var readOnlyKeywords = map[string]struct{}{
 	"SELECT":   {},
 	"WITH":     {},
 	"SHOW":     {},
@@ -23,6 +25,11 @@ var resultKeywords = map[string]struct{}{
 	"EXISTS":   {},
 	"VALUES":   {},
 	"TABLE":    {},
+}
+
+var resultOnlyKeywords = map[string]struct{}{
+	"EXECUTE": {},
+	"CALL":    {},
 }
 
 // leadingKeyword extracts the first SQL keyword outside leading whitespace and
@@ -50,15 +57,44 @@ func isResultQuery(sqlText string) bool {
 		return false
 	}
 	if kw == "WITH" {
-		return !containsTopLevelDMLAfterWith(sqlText)
+		if !containsTopLevelDMLAfterWith(sqlText) {
+			return true
+		}
+		return containsTopLevelKeyword(sqlText, "RETURNING")
 	}
-	_, ok := resultKeywords[kw]
-	return ok
+	if _, ok := readOnlyKeywords[kw]; ok {
+		return true
+	}
+	if _, ok := resultOnlyKeywords[kw]; ok {
+		return true
+	}
+	if kw == "INSERT" || kw == "UPDATE" || kw == "DELETE" {
+		return containsTopLevelKeyword(sqlText, "RETURNING")
+	}
+	return false
 }
 
 // isReadOnlyQuery reports whether sqlText is safe to send via HTTP GET.
 func isReadOnlyQuery(sqlText string) bool {
-	return isResultQuery(sqlText)
+	kw := leadingKeyword(sqlText)
+	if kw == "" {
+		return false
+	}
+	if kw == "WITH" {
+		return !containsTopLevelDMLAfterWith(sqlText)
+	}
+	_, ok := readOnlyKeywords[kw]
+	return ok
+}
+
+// isTransactionBoundary reports whether sqlText starts a transaction control statement.
+func isTransactionBoundary(sqlText string) bool {
+	switch leadingKeyword(sqlText) {
+	case "BEGIN", "START", "COMMIT", "ROLLBACK":
+		return true
+	default:
+		return false
+	}
 }
 
 // parseUseDatabase extracts the target database name if sqlText is a standalone
@@ -162,10 +198,18 @@ func splitPlaceholders(sqlText string) []string {
 		switch {
 		case c == '-' && i+1 < n && sqlText[i+1] == '-':
 			i = skipLineComment(sqlText, i+2, n)
+		case c == '#':
+			i = skipLineComment(sqlText, i+1, n)
 		case c == '/' && i+1 < n && sqlText[i+1] == '*':
 			i = skipBlockComment(sqlText, i+2, n)
 		case c == '\'' || c == '"' || c == '`':
 			i = skipQuoted(sqlText, i, n, c)
+		case c == '$':
+			if tagEnd := matchDollarTag(sqlText, i, n); tagEnd > 0 {
+				i = skipDollarQuoted(sqlText, i, tagEnd, n)
+			} else {
+				i++
+			}
 		case c == '?':
 			parts = append(parts, sqlText[segStart:i])
 			i++
@@ -204,10 +248,18 @@ func bindPositional(sqlText string, args []any) (string, error) {
 }
 
 // formatHTTPParam formats a Go value for CoordinatorDB's HTTP param_<name>
-// URL query string (using "\N" for NULL).
+// URL query string and TSV cell values (using "\N" for NULL).
 func formatHTTPParam(v any) (string, error) {
 	if v == nil {
 		return `\N`, nil
+	}
+	// Unwrap Null[T] before driver.Valuer so rich types (Decimal, BigInt, slices, maps) keep fidelity.
+	if nv, ok := v.(nullableValue); ok {
+		inner, valid := nv.nullUnwrap()
+		if !valid {
+			return `\N`, nil
+		}
+		return formatHTTPParam(inner)
 	}
 	switch val := v.(type) {
 	case Decimal:
@@ -238,6 +290,16 @@ func formatHTTPParam(v any) (string, error) {
 			return `\N`, nil
 		}
 		return val.String(), nil
+	case netip.Addr:
+		if !val.IsValid() {
+			return `\N`, nil
+		}
+		return val.String(), nil
+	case *netip.Addr:
+		if val == nil || !val.IsValid() {
+			return `\N`, nil
+		}
+		return val.String(), nil
 	case time.Time:
 		return formatDateTimePlain(val), nil
 	case *time.Time:
@@ -250,6 +312,11 @@ func formatHTTPParam(v any) (string, error) {
 			return `\N`, nil
 		}
 		return val.String(), nil
+	case json.RawMessage:
+		if val == nil {
+			return `\N`, nil
+		}
+		return string(val), nil
 	case driver.Valuer:
 		dv, err := val.Value()
 		if err != nil {
@@ -267,6 +334,9 @@ func formatHTTPParam(v any) (string, error) {
 	case string:
 		return val, nil
 	case []byte:
+		if val == nil {
+			return `\N`, nil
+		}
 		return string(val), nil
 	case int:
 		return strconv.FormatInt(int64(val), 10), nil
@@ -289,25 +359,249 @@ func formatHTTPParam(v any) (string, error) {
 	case uint64:
 		return strconv.FormatUint(val, 10), nil
 	case float32:
-		return strconv.FormatFloat(float64(val), 'g', -1, 32), nil
+		return formatFloatPlain(float64(val), 32), nil
 	case float64:
-		return strconv.FormatFloat(val, 'g', -1, 64), nil
+		return formatFloatPlain(val, 64), nil
 	}
 
 	rv := reflect.ValueOf(v)
-	if rv.Kind() == reflect.Pointer {
+	switch rv.Kind() {
+	case reflect.Pointer:
 		if rv.IsNil() {
 			return `\N`, nil
 		}
 		return formatHTTPParam(rv.Elem().Interface())
+	case reflect.Slice, reflect.Array:
+		return formatCompositeArrayText(rv)
+	case reflect.Map:
+		return formatCompositeMapText(rv)
+	case reflect.String:
+		return rv.String(), nil
+	case reflect.Bool:
+		if rv.Bool() {
+			return "true", nil
+		}
+		return "false", nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return strconv.FormatUint(rv.Uint(), 10), nil
+	case reflect.Float32:
+		return formatFloatPlain(rv.Float(), 32), nil
+	case reflect.Float64:
+		return formatFloatPlain(rv.Float(), 64), nil
 	}
 	return fmt.Sprint(v), nil
+}
+
+func formatFloatPlain(v float64, bitSize int) string {
+	if math.IsNaN(v) {
+		return "nan"
+	}
+	if math.IsInf(v, 1) {
+		return "inf"
+	}
+	if math.IsInf(v, -1) {
+		return "-inf"
+	}
+	return strconv.FormatFloat(v, 'g', -1, bitSize)
+}
+
+func formatCompositeArrayText(rv reflect.Value) (string, error) {
+	var sb strings.Builder
+	sb.WriteByte('[')
+	for i := 0; i < rv.Len(); i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		elem, err := formatCompositeElementText(rv.Index(i).Interface())
+		if err != nil {
+			return "", err
+		}
+		sb.WriteString(elem)
+	}
+	sb.WriteByte(']')
+	return sb.String(), nil
+}
+
+func formatCompositeMapText(rv reflect.Value) (string, error) {
+	if rv.IsNil() || rv.Len() == 0 {
+		return "{}", nil
+	}
+	type kvPair struct {
+		k string
+		v string
+	}
+	pairs := make([]kvPair, 0, rv.Len())
+	iter := rv.MapRange()
+	for iter.Next() {
+		kText, err := formatCompositeElementText(iter.Key().Interface())
+		if err != nil {
+			return "", err
+		}
+		vText, err := formatCompositeElementText(iter.Value().Interface())
+		if err != nil {
+			return "", err
+		}
+		pairs = append(pairs, kvPair{k: kText, v: vText})
+	}
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i].k < pairs[j].k })
+	var sb strings.Builder
+	sb.WriteByte('{')
+	for i, p := range pairs {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(p.k)
+		sb.WriteByte(':')
+		sb.WriteString(p.v)
+	}
+	sb.WriteByte('}')
+	return sb.String(), nil
+}
+
+// formatCompositeElementText formats a single element inside CoordinatorDB's
+// composite text syntax (Array/Map): NULL as "NULL", strings/dates/UUIDs/IPs
+// single-quoted, numbers/booleans unquoted, nested arrays/maps recursive.
+func formatCompositeElementText(v any) (string, error) {
+	if v == nil {
+		return "NULL", nil
+	}
+	if nv, ok := v.(nullableValue); ok {
+		inner, valid := nv.nullUnwrap()
+		if !valid {
+			return "NULL", nil
+		}
+		return formatCompositeElementText(inner)
+	}
+	switch val := v.(type) {
+	case Decimal:
+		return val.String(), nil
+	case *Decimal:
+		if val == nil {
+			return "NULL", nil
+		}
+		return val.String(), nil
+	case BigInt:
+		return val.String(), nil
+	case *BigInt:
+		if val == nil {
+			return "NULL", nil
+		}
+		return val.String(), nil
+	case *big.Int:
+		if val == nil {
+			return "NULL", nil
+		}
+		return val.String(), nil
+	case UUID:
+		return "'" + val.String() + "'", nil
+	case *UUID:
+		if val == nil {
+			return "NULL", nil
+		}
+		return "'" + val.String() + "'", nil
+	case Date:
+		return "'" + val.String() + "'", nil
+	case *Date:
+		if val == nil {
+			return "NULL", nil
+		}
+		return "'" + val.String() + "'", nil
+	case time.Time:
+		return "'" + formatDateTimePlain(val) + "'", nil
+	case *time.Time:
+		if val == nil {
+			return "NULL", nil
+		}
+		return "'" + formatDateTimePlain(*val) + "'", nil
+	case netip.Addr:
+		if !val.IsValid() {
+			return "NULL", nil
+		}
+		return "'" + val.String() + "'", nil
+	case *netip.Addr:
+		if val == nil || !val.IsValid() {
+			return "NULL", nil
+		}
+		return "'" + val.String() + "'", nil
+	case bool:
+		if val {
+			return "true", nil
+		}
+		return "false", nil
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return formatHTTPParam(val)
+	case float32:
+		return formatFloatPlain(float64(val), 32), nil
+	case float64:
+		return formatFloatPlain(val, 64), nil
+	case string:
+		return quoteSQLString(val), nil
+	case []byte:
+		if val == nil {
+			return "NULL", nil
+		}
+		return quoteSQLString(string(val)), nil
+	case json.RawMessage:
+		if val == nil {
+			return "NULL", nil
+		}
+		return quoteSQLString(string(val)), nil
+	case driver.Valuer:
+		dv, err := val.Value()
+		if err != nil {
+			return "", err
+		}
+		if dv == nil {
+			return "NULL", nil
+		}
+		return formatCompositeElementText(dv)
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer:
+		if rv.IsNil() {
+			return "NULL", nil
+		}
+		return formatCompositeElementText(rv.Elem().Interface())
+	case reflect.Slice, reflect.Array:
+		return formatCompositeArrayText(rv)
+	case reflect.Map:
+		return formatCompositeMapText(rv)
+	case reflect.String:
+		return quoteSQLString(rv.String()), nil
+	case reflect.Bool:
+		if rv.Bool() {
+			return "true", nil
+		}
+		return "false", nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return strconv.FormatUint(rv.Uint(), 10), nil
+	case reflect.Float32:
+		return formatFloatPlain(rv.Float(), 32), nil
+	case reflect.Float64:
+		return formatFloatPlain(rv.Float(), 64), nil
+	}
+	return quoteSQLString(fmt.Sprint(v)), nil
 }
 
 // formatSQLLiteral formats any supported Go value as a safe CoordinatorDB SQL literal.
 func formatSQLLiteral(v any) (string, error) {
 	if v == nil {
 		return "NULL", nil
+	}
+	// Unwrap Null[T] before driver.Valuer so Decimal, BigInt, UUID, Date, slices,
+	// and maps retain exact CoordinatorDB SQL literal encoding.
+	if nv, ok := v.(nullableValue); ok {
+		inner, valid := nv.nullUnwrap()
+		if !valid {
+			return "NULL", nil
+		}
+		return formatSQLLiteral(inner)
 	}
 	switch val := v.(type) {
 	case Decimal:
@@ -338,6 +632,16 @@ func formatSQLLiteral(v any) (string, error) {
 			return "NULL", nil
 		}
 		return "to_date('" + val.String() + "')", nil
+	case netip.Addr:
+		if !val.IsValid() {
+			return "NULL", nil
+		}
+		return quoteSQLString(val.String()), nil
+	case *netip.Addr:
+		if val == nil || !val.IsValid() {
+			return "NULL", nil
+		}
+		return quoteSQLString(val.String()), nil
 	case time.Time:
 		return formatTimeLiteral(val), nil
 	case *time.Time:
@@ -350,6 +654,11 @@ func formatSQLLiteral(v any) (string, error) {
 			return "NULL", nil
 		}
 		return formatBigIntLiteral(val), nil
+	case json.RawMessage:
+		if val == nil {
+			return "NULL", nil
+		}
+		return quoteSQLString(string(val)), nil
 	case driver.Valuer:
 		dv, err := val.Value()
 		if err != nil {
@@ -620,6 +929,12 @@ func containsTopLevelDMLAfterWith(sqlText string) bool {
 		switch {
 		case c == '\'' || c == '"' || c == '`':
 			i = skipQuoted(sqlText, i, n, c)
+		case c == '$':
+			if tagEnd := matchDollarTag(sqlText, i, n); tagEnd > 0 {
+				i = skipDollarQuoted(sqlText, i, tagEnd, n)
+			} else {
+				i++
+			}
 		case c == '(':
 			depth++
 			i++
@@ -637,6 +952,46 @@ func containsTopLevelDMLAfterWith(sqlText string) bool {
 				case "SELECT":
 					return false
 				}
+			}
+			i += len(word)
+		default:
+			i++
+		}
+	}
+	return false
+}
+
+func containsTopLevelKeyword(sqlText, targetUpper string) bool {
+	n := len(sqlText)
+	i := 0
+	depth := 0
+	for i < n {
+		i = skipWhitespaceAndComments(sqlText, i, n)
+		if i >= n {
+			break
+		}
+		c := sqlText[i]
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			i = skipQuoted(sqlText, i, n, c)
+		case c == '$':
+			if tagEnd := matchDollarTag(sqlText, i, n); tagEnd > 0 {
+				i = skipDollarQuoted(sqlText, i, tagEnd, n)
+			} else {
+				i++
+			}
+		case c == '(':
+			depth++
+			i++
+		case c == ')':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case isSQLWordStart(c):
+			word := readSQLWord(sqlText, i, n)
+			if depth == 0 && strings.EqualFold(word, targetUpper) {
+				return true
 			}
 			i += len(word)
 		default:
@@ -682,6 +1037,19 @@ func extractTrailingWordTokens(sqlText string) []string {
 				tokens = append(tokens, sqlText[i:end])
 			}
 			i = end
+		case c == '$':
+			if tagEnd := matchDollarTag(sqlText, i, n); tagEnd > 0 {
+				end := skipDollarQuoted(sqlText, i, tagEnd, n)
+				if depth == 0 {
+					tokens = append(tokens, sqlText[i:end])
+				}
+				i = end
+			} else {
+				if depth == 0 {
+					tokens = append(tokens, "$")
+				}
+				i++
+			}
 		case isSQLWordStart(c):
 			word := readSQLWord(sqlText, i, n)
 			if depth == 0 {
@@ -703,6 +1071,11 @@ func advanceOneSQLToken(sqlText string, i, n int) int {
 	if c == '\'' || c == '"' || c == '`' {
 		return skipQuoted(sqlText, i, n, c)
 	}
+	if c == '$' {
+		if tagEnd := matchDollarTag(sqlText, i, n); tagEnd > 0 {
+			return skipDollarQuoted(sqlText, i, tagEnd, n)
+		}
+	}
 	if isSQLWordStart(c) {
 		end := i + 1
 		for end < n && isSQLWordPart(sqlText[end]) {
@@ -720,6 +1093,8 @@ func skipWhitespaceAndComments(sqlText string, i, n int) int {
 			i++
 		} else if c == '-' && i+1 < n && sqlText[i+1] == '-' {
 			i = skipLineComment(sqlText, i+2, n)
+		} else if c == '#' {
+			i = skipLineComment(sqlText, i+1, n)
 		} else if c == '/' && i+1 < n && sqlText[i+1] == '*' {
 			i = skipBlockComment(sqlText, i+2, n)
 		} else {
@@ -736,10 +1111,22 @@ func skipLineComment(sqlText string, i, n int) int {
 	return i
 }
 
+// skipBlockComment handles nested /* ... /* ... */ ... */ comments matching CoordinatorDB's lexer.
 func skipBlockComment(sqlText string, i, n int) int {
+	depth := 1
 	for i+1 < n {
+		if sqlText[i] == '/' && sqlText[i+1] == '*' {
+			depth++
+			i += 2
+			continue
+		}
 		if sqlText[i] == '*' && sqlText[i+1] == '/' {
-			return i + 2
+			depth--
+			i += 2
+			if depth == 0 {
+				return i
+			}
+			continue
 		}
 		i++
 	}
@@ -762,6 +1149,36 @@ func skipQuoted(sqlText string, start, n int, quote byte) int {
 			return i + 1
 		}
 		i++
+	}
+	return n
+}
+
+// matchDollarTag checks if sqlText[start:] begins with $$ or $tag$ (where tag
+// matches [A-Za-z_][A-Za-z0-9_]*). Returns the index just after the closing '$', or 0.
+func matchDollarTag(sqlText string, start, n int) int {
+	if start >= n || sqlText[start] != '$' {
+		return 0
+	}
+	if start+1 < n && sqlText[start+1] == '$' {
+		return start + 2
+	}
+	if start+1 >= n || !isSQLWordStart(sqlText[start+1]) {
+		return 0
+	}
+	i := start + 2
+	for i < n && isSQLWordPart(sqlText[i]) {
+		i++
+	}
+	if i < n && sqlText[i] == '$' {
+		return i + 1
+	}
+	return 0
+}
+
+func skipDollarQuoted(sqlText string, start, tagEnd, n int) int {
+	tag := sqlText[start:tagEnd]
+	if idx := strings.Index(sqlText[tagEnd:], tag); idx >= 0 {
+		return tagEnd + idx + len(tag)
 	}
 	return n
 }

@@ -41,7 +41,7 @@ func BenchmarkScanStructCached(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		rows, err := newRows(nopCloser{strings.NewReader(payload)})
+		rows, err := newRows(nopCloser{strings.NewReader(payload)}, "text/tab-separated-values; charset=UTF-8; header=present")
 		if err != nil {
 			b.Fatal(err)
 		}

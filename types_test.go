@@ -27,6 +27,65 @@ func TestParseColumnType(t *testing.T) {
 	if saf.BaseType != "UInt64" {
 		t.Fatalf("unexpected SimpleAggregateFunction ColumnType: %+v", saf)
 	}
+
+	arrTZ := ParseColumnType("ts_arr", "Array(DateTime64(6, 'Asia/Tokyo'))")
+	if arrTZ.BaseType != "Array" || arrTZ.ElementType == nil || arrTZ.ElementType.Timezone == nil || arrTZ.ElementType.Timezone.String() != "Asia/Tokyo" {
+		t.Fatalf("unexpected Array(DateTime64) ColumnType: %+v", arrTZ)
+	}
+
+	var tsSlice []time.Time
+	if err := scanCell(&tsSlice, tsvCell{data: []byte("['2026-12-19 09:00:00.000000']")}, arrTZ); err != nil {
+		t.Fatalf("scanCell Array(DateTime64) failed: %v", err)
+	}
+	tokyo, _ := time.LoadLocation("Asia/Tokyo")
+	wantTS := time.Date(2026, time.December, 19, 9, 0, 0, 0, tokyo)
+	if len(tsSlice) != 1 || !tsSlice[0].Equal(wantTS) {
+		t.Fatalf("expected %v, got %v", wantTS, tsSlice)
+	}
+
+	// JSON column scanned into map[string]any and Null[map[string]any] must use json.Unmarshal.
+	jsonCol := ParseColumnType("meta", "Nullable(JSON)")
+	var jsonMap map[string]any
+	if err := scanCell(&jsonMap, tsvCell{data: []byte(`{"role":"admin","tier":3}`)}, jsonCol); err != nil {
+		t.Fatalf("scanCell JSON->map failed: %v", err)
+	}
+	if jsonMap["role"] != "admin" || jsonMap["tier"] != float64(3) {
+		t.Fatalf("unexpected JSON map: %#v", jsonMap)
+	}
+	var nullJSON Null[map[string]any]
+	if err := scanCell(&nullJSON, tsvCell{data: []byte(`{"role":"owner","tier":9}`)}, jsonCol); err != nil {
+		t.Fatalf("scanCell Nullable(JSON)->Null[map[string]any] failed: %v", err)
+	}
+	if !nullJSON.Valid || nullJSON.V["role"] != "owner" || nullJSON.V["tier"] != float64(9) {
+		t.Fatalf("unexpected Null[map[string]any]: %+v", nullJSON)
+	}
+	if err := scanCell(&nullJSON, tsvCell{isNull: true}, jsonCol); err != nil || nullJSON.Valid {
+		t.Fatalf("expected invalid Null[map[string]any] on NULL, got %+v err=%v", nullJSON, err)
+	}
+
+	// Null[[]time.Time] on Nullable(Array(DateTime64(6, 'Asia/Tokyo'))) must preserve inner Timezone!
+	nullArrTZ := ParseColumnType("ts_arr", "Nullable(Array(DateTime64(6, 'Asia/Tokyo')))")
+	var nullTS Null[[]time.Time]
+	if err := scanCell(&nullTS, tsvCell{data: []byte("['2026-12-19 09:00:00.000000']")}, nullArrTZ); err != nil {
+		t.Fatalf("scanCell Nullable(Array(DateTime64))->Null[[]time.Time] failed: %v", err)
+	}
+	if !nullTS.Valid || len(nullTS.V) != 1 || !nullTS.V[0].Equal(wantTS) {
+		t.Fatalf("expected Null[[]time.Time]=[%v], got %+v", wantTS, nullTS)
+	}
+
+	// Tuple column scanned into struct.
+	tupleCol := ParseColumnType("pair", "Tuple(name String, score Int64)")
+	type Pair struct {
+		Name  string `cdb:"name"`
+		Score int64  `cdb:"score"`
+	}
+	var pair Pair
+	if err := scanCell(&pair, tsvCell{data: []byte("('alice',42)")}, tupleCol); err != nil {
+		t.Fatalf("scanCell Tuple->struct failed: %v", err)
+	}
+	if pair.Name != "alice" || pair.Score != 42 {
+		t.Fatalf("unexpected Tuple struct: %+v", pair)
+	}
 }
 
 func TestCustomTypes(t *testing.T) {
