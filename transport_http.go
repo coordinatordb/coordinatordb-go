@@ -39,13 +39,94 @@ func NewHTTPTransport(opts *Options) (Transport, error) {
 	return newHTTPTransport(cfg), nil
 }
 
+type sessionCloseHeadersKey struct{}
+
+func withSessionCloseHeaders(ctx context.Context, headers map[string]string) context.Context {
+	return context.WithValue(ctx, sessionCloseHeadersKey{}, headers)
+}
+
+func sessionCloseHeadersFromContext(ctx context.Context) map[string]string {
+	if ctx == nil {
+		return nil
+	}
+	h, _ := ctx.Value(sessionCloseHeadersKey{}).(map[string]string)
+	return h
+}
+
+type sessionPinEntry struct {
+	idx       int
+	expiresAt time.Time
+}
+
+type sessionPinStore struct {
+	mu   sync.Mutex
+	pins map[string]sessionPinEntry
+}
+
+func newSessionPinStore() *sessionPinStore {
+	return &sessionPinStore{pins: make(map[string]sessionPinEntry)}
+}
+
+func (s *sessionPinStore) get(id string) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.pins[id]
+	if !ok {
+		return 0, false
+	}
+	if time.Now().After(e.expiresAt) {
+		delete(s.pins, id)
+		return 0, false
+	}
+	return e.idx, true
+}
+
+func (s *sessionPinStore) set(id string, idx int, timeout time.Duration) {
+	if timeout < DefaultSessionTimeout {
+		timeout = DefaultSessionTimeout
+	}
+	ttl := timeout + 30*time.Second
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pins[id] = sessionPinEntry{idx: idx, expiresAt: time.Now().Add(ttl)}
+	if len(s.pins) > 4096 {
+		now := time.Now()
+		for k, v := range s.pins {
+			if now.After(v.expiresAt) {
+				delete(s.pins, k)
+			}
+		}
+	}
+}
+
+func (s *sessionPinStore) touch(id string, timeout time.Duration) {
+	if timeout < DefaultSessionTimeout {
+		timeout = DefaultSessionTimeout
+	}
+	ttl := timeout + 30*time.Second
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.pins[id]; ok {
+		e.expiresAt = time.Now().Add(ttl)
+		s.pins[id] = e
+	}
+}
+
+func (s *sessionPinStore) delete(id string) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.pins[id]
+	delete(s.pins, id)
+	return e.idx, ok
+}
+
 // httpTransport implements [Transport] over CoordinatorDB's HTTP/1.1 SQL API
 // with multi-endpoint cluster failover and sticky stateful session pinning.
 type httpTransport struct {
 	cfg        *normalizedConfig
 	endpoints  []endpointConfig
 	activeIdx  atomic.Uint64
-	sessionPin sync.Map // map[string]int (sessionID -> endpoint index)
+	sessionPin *sessionPinStore
 	httpClient *http.Client
 	ownedPool  *http.Transport
 	authHeader string
@@ -105,6 +186,7 @@ func newHTTPTransport(cfg *normalizedConfig) *httpTransport {
 	return &httpTransport{
 		cfg:        cfg,
 		endpoints:  eps,
+		sessionPin: newSessionPinStore(),
 		httpClient: client,
 		ownedPool:  ownedPool,
 		authHeader: authHeader,
@@ -140,7 +222,11 @@ func (t *httpTransport) Ping(ctx context.Context) error {
 }
 
 func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) error {
-	ctx, cancel := t.withEffectiveTimeout(ctx, 0)
+	timeout := t.cfg.queryTimeout
+	if timeout == 0 {
+		timeout = t.cfg.connectTimeout
+	}
+	ctx, cancel := t.withEffectiveTimeout(ctx, timeout)
 	defer cancel()
 
 	endpoint := ep.baseURL() + "/ping"
@@ -173,8 +259,12 @@ func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) err
 func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*ExecuteResponse, error) {
 	// Stateful sessions must stay pinned to the node that owns session_id.
 	if req.Session != nil && req.Session.ID != "" {
-		if pinned, ok := t.sessionPin.Load(req.Session.ID); ok {
-			return t.executeEndpoint(ctx, t.endpoints[pinned.(int)], req)
+		if pinned, ok := t.sessionPin.get(req.Session.ID); ok {
+			resp, err := t.executeEndpoint(ctx, t.endpoints[pinned], req)
+			if err == nil {
+				t.sessionPin.touch(req.Session.ID, req.Session.Timeout)
+			}
+			return resp, err
 		}
 		start := t.currentEndpointIndex()
 		var lastErr error
@@ -182,7 +272,7 @@ func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exec
 			idx := (start + offset) % len(t.endpoints)
 			resp, err := t.executeEndpoint(ctx, t.endpoints[idx], req)
 			if err == nil {
-				t.sessionPin.Store(req.Session.ID, idx)
+				t.sessionPin.set(req.Session.ID, idx, req.Session.Timeout)
 				if idx != start {
 					t.activeIdx.Store(uint64(idx))
 				}
@@ -190,7 +280,7 @@ func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exec
 			}
 			var cdbErr *Error
 			if errors.As(err, &cdbErr) && cdbErr.InTransaction != nil {
-				t.sessionPin.Store(req.Session.ID, idx)
+				t.sessionPin.set(req.Session.ID, idx, req.Session.Timeout)
 				return nil, err
 			}
 			lastErr = err
@@ -274,18 +364,82 @@ func (t *httpTransport) executeEndpoint(ctx context.Context, ep endpointConfig, 
 }
 
 func (t *httpTransport) Insert(ctx context.Context, req *InsertRequest) error {
-	ctx, cancel := t.withEffectiveTimeout(ctx, req.Timeout)
-	defer cancel()
-
-	idx := t.currentEndpointIndex()
-	if req.Session != nil && req.Session.ID != "" {
-		if pinned, ok := t.sessionPin.Load(req.Session.ID); ok {
-			idx = pinned.(int)
+	// Detect if Body can be replayed across failover attempts (io.ReadSeeker).
+	seeker, canSeek := req.Body.(io.ReadSeeker)
+	var startPos int64
+	if canSeek {
+		if pos, err := seeker.Seek(0, io.SeekCurrent); err == nil {
+			startPos = pos
 		} else {
-			t.sessionPin.Store(req.Session.ID, idx)
+			canSeek = false
 		}
 	}
-	ep := t.endpoints[idx]
+
+	if req.Session != nil && req.Session.ID != "" {
+		if pinned, ok := t.sessionPin.get(req.Session.ID); ok {
+			err := t.insertEndpoint(ctx, t.endpoints[pinned], req)
+			if err == nil {
+				t.sessionPin.touch(req.Session.ID, req.Session.Timeout)
+			}
+			return err
+		}
+		start := t.currentEndpointIndex()
+		var lastErr error
+		for offset := 0; offset < len(t.endpoints); offset++ {
+			if offset > 0 && canSeek {
+				if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
+					return lastErr
+				}
+			}
+			idx := (start + offset) % len(t.endpoints)
+			err := t.insertEndpoint(ctx, t.endpoints[idx], req)
+			if err == nil {
+				t.sessionPin.set(req.Session.ID, idx, req.Session.Timeout)
+				if idx != start {
+					t.activeIdx.Store(uint64(idx))
+				}
+				return nil
+			}
+			var cdbErr *Error
+			if errors.As(err, &cdbErr) && cdbErr.InTransaction != nil {
+				t.sessionPin.set(req.Session.ID, idx, req.Session.Timeout)
+				return err
+			}
+			lastErr = err
+			if !canSeek || req.Session.Check || offset+1 >= len(t.endpoints) || !shouldFailoverWrite(ctx, err) {
+				return err
+			}
+		}
+		return lastErr
+	}
+
+	start := t.currentEndpointIndex()
+	var lastErr error
+	for offset := 0; offset < len(t.endpoints); offset++ {
+		if offset > 0 && canSeek {
+			if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
+				return lastErr
+			}
+		}
+		idx := (start + offset) % len(t.endpoints)
+		err := t.insertEndpoint(ctx, t.endpoints[idx], req)
+		if err == nil {
+			if idx != start {
+				t.activeIdx.Store(uint64(idx))
+			}
+			return nil
+		}
+		lastErr = err
+		if !canSeek || offset+1 >= len(t.endpoints) || !shouldFailoverWrite(ctx, err) {
+			return err
+		}
+	}
+	return lastErr
+}
+
+func (t *httpTransport) insertEndpoint(ctx context.Context, ep endpointConfig, req *InsertRequest) error {
+	ctx, cancel := t.withEffectiveTimeout(ctx, req.Timeout)
+	defer cancel()
 
 	endpoint := t.buildQueryURL(ep, req.Database, req.Query, req.Params, req.Session)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, req.Body)
@@ -318,8 +472,8 @@ func (t *httpTransport) CloseSession(ctx context.Context, sessionID string) erro
 		return nil
 	}
 	idx := t.currentEndpointIndex()
-	if pinned, ok := t.sessionPin.LoadAndDelete(sessionID); ok {
-		idx = pinned.(int)
+	if pinned, ok := t.sessionPin.delete(sessionID); ok {
+		idx = pinned
 	}
 	ep := t.endpoints[idx]
 
@@ -327,6 +481,7 @@ func (t *httpTransport) CloseSession(ctx context.Context, sessionID string) erro
 	if t.cfg.connectTimeout > 0 && t.cfg.connectTimeout < timeout {
 		timeout = t.cfg.connectTimeout
 	}
+	sessionHeaders := sessionCloseHeadersFromContext(ctx)
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -335,7 +490,7 @@ func (t *httpTransport) CloseSession(ctx context.Context, sessionID string) erro
 	if err != nil {
 		return fmt.Errorf("coordinatordb: build session close request: %w", err)
 	}
-	t.applyHeaders(httpReq, nil)
+	t.applyHeaders(httpReq, sessionHeaders)
 
 	resp, err := t.httpClient.Do(httpReq)
 	if err != nil {

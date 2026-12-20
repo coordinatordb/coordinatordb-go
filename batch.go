@@ -89,10 +89,6 @@ func (b *Batch) Append(values ...any) error {
 		return errors.New("coordinatordb: Batch.Append requires at least one value")
 	}
 
-	if err := b.ensureStreamLocked(); err != nil {
-		return err
-	}
-
 	b.rowBuf = b.rowBuf[:0]
 	var err error
 	if b.cfg.format == FormatTSV {
@@ -101,6 +97,10 @@ func (b *Batch) Append(values ...any) error {
 		b.rowBuf, err = appendBatchValuesRow(b.rowBuf, values)
 	}
 	if err != nil {
+		return err
+	}
+
+	if err := b.ensureStreamLocked(); err != nil {
 		return err
 	}
 
@@ -377,12 +377,11 @@ func normalizeBatchInsertSQL(insertSQL string, format Format) (string, []string,
 	}
 
 	// Strip trailing FORMAT <name> or VALUES if caller included them.
-	upper := strings.ToUpper(trimmed)
-	if hasTrailingFormatClause(trimmed) {
-		if idx := strings.LastIndex(upper, "FORMAT"); idx >= 0 {
-			trimmed = strings.TrimSpace(trimmed[:idx])
-		}
-	} else if strings.HasSuffix(upper, " VALUES") || strings.HasSuffix(upper, "\tVALUES") || strings.HasSuffix(upper, "\nVALUES") {
+	if idx := trailingFormatClauseStart(trimmed); idx >= 0 {
+		trimmed = strings.TrimSpace(trimmed[:idx])
+	} else if len(trimmed) > len("VALUES") &&
+		strings.EqualFold(trimmed[len(trimmed)-len("VALUES"):], "VALUES") &&
+		isASCIIWhitespace(trimmed[len(trimmed)-len("VALUES")-1]) {
 		trimmed = strings.TrimSpace(trimmed[:len(trimmed)-len("VALUES")])
 	}
 
@@ -424,6 +423,24 @@ func extractInsertColumnList(sqlText string) []string {
 	end := -1
 	for j := start; j < n; j++ {
 		c := sqlText[j]
+		if c == '-' && j+1 < n && sqlText[j+1] == '-' {
+			j = skipLineComment(sqlText, j+2, n) - 1
+			continue
+		}
+		if c == '#' && j+1 < n && (sqlText[j+1] == '!' || sqlText[j+1] == ' ') {
+			j = skipLineComment(sqlText, j+2, n) - 1
+			continue
+		}
+		if c == '/' && j+1 < n && sqlText[j+1] == '*' {
+			j = skipBlockComment(sqlText, j+2, n) - 1
+			continue
+		}
+		if c == '$' {
+			if tagEnd := matchDollarTag(sqlText, j, n); tagEnd > 0 {
+				j = skipDollarQuoted(sqlText, j, tagEnd, n) - 1
+				continue
+			}
+		}
 		if c == '\'' || c == '"' || c == '`' {
 			j = skipQuoted(sqlText, j, n, c) - 1
 			continue
@@ -445,8 +462,7 @@ func extractInsertColumnList(sqlText string) []string {
 	parts := splitTopLevelCommas(inner)
 	cols := make([]string, 0, len(parts))
 	for _, p := range parts {
-		name := strings.TrimSpace(p)
-		name = strings.Trim(name, "`\"")
+		name := unquoteSQLIdentifier(strings.TrimSpace(p))
 		if name != "" {
 			cols = append(cols, name)
 		}

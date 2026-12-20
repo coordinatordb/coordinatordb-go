@@ -109,8 +109,12 @@ func (c *Client) Exec(ctx context.Context, query string, opts ...QueryOption) er
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.Body.Close()
+	_, copyErr := io.Copy(io.Discard, resp.Body)
+	closeErr := resp.Body.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 // Query executes a SQL query and returns an O(1)-memory streaming [*Rows] cursor.
@@ -266,6 +270,9 @@ func (c *Client) BeginTx(ctx context.Context, opts ...TxOption) (*Tx, error) {
 		return nil, ErrClosed
 	}
 	cfg := applyTxOptions(opts)
+	if err := validateTxIsolation(cfg.isolation); err != nil {
+		return nil, err
+	}
 	ro := c.cfg.readOnly
 	if cfg.readOnly != nil {
 		ro = *cfg.readOnly

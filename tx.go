@@ -32,6 +32,19 @@ type Tx struct {
 	done bool
 }
 
+func validateTxIsolation(level string) error {
+	if strings.TrimSpace(level) == "" {
+		return nil
+	}
+	norm := strings.ToUpper(strings.Join(strings.Fields(strings.NewReplacer("_", " ", "-", " ").Replace(level)), " "))
+	switch norm {
+	case "DEFAULT", "REPEATABLE READ", "SNAPSHOT":
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported transaction isolation level %q (CoordinatorDB supports MVCC Snapshot Isolation / REPEATABLE READ)", ErrInvalidConfig, level)
+	}
+}
+
 func startTxOnSession(
 	ctx context.Context,
 	session *Session,
@@ -133,7 +146,11 @@ func runTxCallback(ctx context.Context, tx *Tx, fn func(tx *Tx) error) (retErr e
 		_ = tx.Rollback(context.Background())
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		_ = tx.Rollback(context.Background())
+		return err
+	}
+	return nil
 }
 
 // SessionID returns the CoordinatorDB HTTP session_id backing this transaction.
@@ -226,6 +243,9 @@ func (tx *Tx) Savepoint(name string) error {
 
 // SavepointContext creates a named savepoint using an explicit context.
 func (tx *Tx) SavepointContext(ctx context.Context, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("%w: savepoint name cannot be empty", ErrInvalidConfig)
+	}
 	return tx.ExecContext(ctx, "SAVEPOINT "+quoteIdentifier(name), WithReadWrite())
 }
 
@@ -236,6 +256,9 @@ func (tx *Tx) RollbackTo(name string) error {
 
 // RollbackToContext rolls back changes to a named savepoint using an explicit context.
 func (tx *Tx) RollbackToContext(ctx context.Context, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("%w: savepoint name cannot be empty", ErrInvalidConfig)
+	}
 	return tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT "+quoteIdentifier(name), WithReadWrite())
 }
 
@@ -246,6 +269,9 @@ func (tx *Tx) ReleaseSavepoint(name string) error {
 
 // ReleaseSavepointContext releases a named savepoint using an explicit context.
 func (tx *Tx) ReleaseSavepointContext(ctx context.Context, name string) error {
+	if strings.TrimSpace(name) == "" {
+		return fmt.Errorf("%w: savepoint name cannot be empty", ErrInvalidConfig)
+	}
 	return tx.ExecContext(ctx, "RELEASE SAVEPOINT "+quoteIdentifier(name), WithReadWrite())
 }
 
@@ -257,13 +283,17 @@ func (tx *Tx) Commit(ctx context.Context) error {
 		tx.mu.Unlock()
 		return ErrClosed
 	}
-	tx.done = true
 	tx.mu.Unlock()
 
 	if ctx == nil {
 		ctx = tx.ctx
 	}
 	commitErr := tx.session.Exec(ctx, "COMMIT", tx.mergeQueryOpts(nil, true)...)
+	if commitErr == nil || tx.ownsSession {
+		tx.mu.Lock()
+		tx.done = true
+		tx.mu.Unlock()
+	}
 	if tx.ownsSession {
 		_ = tx.session.Close(context.Background())
 	}
@@ -332,6 +362,9 @@ func quoteIdentifier(name string) string {
 	if trimmed == "" {
 		return `""`
 	}
-	escaped := strings.ReplaceAll(trimmed, `"`, `""`)
+	// CoordinatorDB's lexer interprets backslash escapes inside "..." identifiers,
+	// so both '\' and '"' must be escaped to prevent identifier breakout / SQL injection.
+	escaped := strings.ReplaceAll(trimmed, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `""`)
 	return `"` + escaped + `"`
 }

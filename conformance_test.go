@@ -1,7 +1,12 @@
 package coordinatordb
 
 import (
+	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -140,6 +145,25 @@ func TestContractSpec_ConformanceVectors(t *testing.T) {
 			SQL      string `json:"sql"`
 			Expected string `json:"expected"`
 		} `json:"sql_use_database"`
+		SQLPrepareFormat []struct {
+			SQL      string `json:"sql"`
+			Format   string `json:"format"`
+			Expected string `json:"expected"`
+		} `json:"sql_prepare_format"`
+		QuoteIdentifier []struct {
+			Raw      string `json:"raw"`
+			Expected string `json:"expected"`
+		} `json:"quote_identifier"`
+		SQLLiteralEncoding []struct {
+			Kind     string          `json:"kind"`
+			Value    json.RawMessage `json:"value"`
+			Expected string          `json:"expected"`
+		} `json:"sql_literal_encoding"`
+		HTTPParamEncoding []struct {
+			Kind     string          `json:"kind"`
+			Value    json.RawMessage `json:"value"`
+			Expected string          `json:"expected"`
+		} `json:"http_param_encoding"`
 	}
 	if err := json.Unmarshal(data, &spec); err != nil {
 		t.Fatalf("unmarshal spec/conformance.json: %v", err)
@@ -253,5 +277,179 @@ func TestContractSpec_ConformanceVectors(t *testing.T) {
 		} else if !ok || got != tc.Expected {
 			t.Fatalf("parseUseDatabase(%q) = (%q, %v), want (%q, true)", tc.SQL, got, ok, tc.Expected)
 		}
+	}
+
+	for _, tc := range spec.SQLPrepareFormat {
+		if got := prepareForFormat(tc.SQL, Format(tc.Format)); got != tc.Expected {
+			t.Fatalf("prepareForFormat(%q, %q) = %q, want %q", tc.SQL, tc.Format, got, tc.Expected)
+		}
+	}
+
+	for _, tc := range spec.QuoteIdentifier {
+		if got := quoteIdentifier(tc.Raw); got != tc.Expected {
+			t.Fatalf("quoteIdentifier(%q) = %q, want %q", tc.Raw, got, tc.Expected)
+		}
+	}
+
+	for _, tc := range spec.SQLLiteralEncoding {
+		val := decodeConformanceValue(t, tc.Kind, tc.Value)
+		got, err := formatSQLLiteral(val)
+		if err != nil {
+			t.Fatalf("formatSQLLiteral(%s) error: %v", tc.Kind, err)
+		}
+		if got != tc.Expected {
+			t.Fatalf("formatSQLLiteral(%s) = %q, want %q", tc.Kind, got, tc.Expected)
+		}
+	}
+
+	for _, tc := range spec.HTTPParamEncoding {
+		val := decodeConformanceValue(t, tc.Kind, tc.Value)
+		got, err := formatHTTPParam(val)
+		if err != nil {
+			t.Fatalf("formatHTTPParam(%s) error: %v", tc.Kind, err)
+		}
+		if got != tc.Expected {
+			t.Fatalf("formatHTTPParam(%s) = %q, want %q", tc.Kind, got, tc.Expected)
+		}
+	}
+
+	// Verify Decimal rejects fractions and scientific notation, and Exec propagates mid-stream read errors.
+	if _, err := ParseDecimal("1/3"); err == nil {
+		t.Fatal("expected ParseDecimal(\"1/3\") to fail")
+	}
+	if _, err := ParseDecimal("1e-20"); err == nil {
+		t.Fatal("expected ParseDecimal(\"1e-20\") to fail")
+	}
+	if err := validateTxIsolation("SERIALIZABLE"); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for SERIALIZABLE, got %v", err)
+	}
+	if err := validateTxIsolation("REPEATABLE READ"); err != nil {
+		t.Fatalf("expected REPEATABLE READ to be accepted, got %v", err)
+	}
+}
+
+type failingReadCloser struct{ err error }
+
+func (f failingReadCloser) Read([]byte) (int, error) { return 0, f.err }
+func (f failingReadCloser) Close() error             { return nil }
+
+type mockExecTransport struct{ err error }
+
+func (m mockExecTransport) Ping(context.Context) error { return nil }
+func (m mockExecTransport) Execute(context.Context, *ExecuteRequest) (*ExecuteResponse, error) {
+	return &ExecuteResponse{Body: failingReadCloser{err: m.err}, StatusCode: 200}, nil
+}
+func (m mockExecTransport) Insert(context.Context, *InsertRequest) error { return nil }
+func (m mockExecTransport) CloseSession(context.Context, string) error   { return nil }
+func (m mockExecTransport) Close() error                                 { return nil }
+
+func TestClientExec_PropagatesMidStreamError(t *testing.T) {
+	wantErr := io.ErrUnexpectedEOF
+	c, err := Open(&Options{Transport: mockExecTransport{err: wantErr}})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	if err := c.Exec(context.Background(), "SELECT 1"); !errors.Is(err, wantErr) {
+		t.Fatalf("Exec mid-stream error = %v, want %v", err, wantErr)
+	}
+}
+
+func decodeConformanceValue(t *testing.T, kind string, raw json.RawMessage) any {
+	t.Helper()
+	switch kind {
+	case "null":
+		return nil
+	case "bool":
+		var b bool
+		if err := json.Unmarshal(raw, &b); err != nil {
+			t.Fatalf("unmarshal bool: %v", err)
+		}
+		return b
+	case "int64":
+		var s string
+		_ = json.Unmarshal(raw, &s)
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			t.Fatalf("parse int64 %q: %v", s, err)
+		}
+		return v
+	case "uint64":
+		var s string
+		_ = json.Unmarshal(raw, &s)
+		v, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			t.Fatalf("parse uint64 %q: %v", s, err)
+		}
+		return v
+	case "int128", "uint128", "uint256":
+		var s string
+		_ = json.Unmarshal(raw, &s)
+		v, err := ParseBigInt(s)
+		if err != nil {
+			t.Fatalf("parse bigint %q: %v", s, err)
+		}
+		return v
+	case "float64_nan":
+		return math.NaN()
+	case "float64_pos_inf":
+		return math.Inf(1)
+	case "float64_neg_inf":
+		return math.Inf(-1)
+	case "decimal":
+		var s string
+		_ = json.Unmarshal(raw, &s)
+		return MustDecimal(s)
+	case "string":
+		var s string
+		_ = json.Unmarshal(raw, &s)
+		return s
+	case "bytes_hex":
+		var s string
+		_ = json.Unmarshal(raw, &s)
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			t.Fatalf("decode hex %q: %v", s, err)
+		}
+		return b
+	case "date":
+		var s string
+		_ = json.Unmarshal(raw, &s)
+		d, err := ParseDate(s)
+		if err != nil {
+			t.Fatalf("parse date %q: %v", s, err)
+		}
+		return d
+	case "datetime_utc":
+		var s string
+		_ = json.Unmarshal(raw, &s)
+		tm, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatalf("parse datetime %q: %v", s, err)
+		}
+		return tm
+	case "uuid":
+		var s string
+		_ = json.Unmarshal(raw, &s)
+		u, err := ParseUUID(s)
+		if err != nil {
+			t.Fatalf("parse uuid %q: %v", s, err)
+		}
+		return u
+	case "array_int64":
+		var arr []int64
+		_ = json.Unmarshal(raw, &arr)
+		return arr
+	case "array_string":
+		var arr []string
+		_ = json.Unmarshal(raw, &arr)
+		return arr
+	case "map_string_int64":
+		var mp map[string]int64
+		_ = json.Unmarshal(raw, &mp)
+		return mp
+	default:
+		t.Fatalf("unknown conformance value kind %q", kind)
+		return nil
 	}
 }

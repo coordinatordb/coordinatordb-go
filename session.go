@@ -35,6 +35,7 @@ type Session struct {
 	established   bool
 	inTransaction bool
 	activeStream  bool
+	activeCloser  io.Closer
 	closed        bool
 }
 
@@ -99,8 +100,12 @@ func (s *Session) Exec(ctx context.Context, query string, opts ...QueryOption) e
 	if err != nil {
 		return err
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.Body.Close()
+	_, copyErr := io.Copy(io.Discard, resp.Body)
+	closeErr := resp.Body.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
 }
 
 // Query executes a SQL query inside this stateful session and returns a
@@ -210,6 +215,9 @@ func (s *Session) PrepareBatch(ctx context.Context, insertSQL string, opts ...Ba
 // keeping this [*Session] open for further use.
 func (s *Session) BeginTx(ctx context.Context, opts ...TxOption) (*Tx, error) {
 	cfg := applyTxOptions(opts)
+	if err := validateTxIsolation(cfg.isolation); err != nil {
+		return nil, err
+	}
 	ro := s.readOnly
 	if cfg.readOnly != nil {
 		ro = *cfg.readOnly
@@ -230,7 +238,8 @@ func (s *Session) Tx(ctx context.Context, fn func(tx *Tx) error, opts ...TxOptio
 }
 
 // Close explicitly closes the server-side HTTP session (POST /?session_id=...&session_close=1),
-// immediately rolling back any uncommitted transaction. Safe to call multiple times.
+// immediately rolling back any uncommitted transaction. Any open streaming cursor on this
+// session is closed first so the server accepts session_close=1 cleanly. Safe to call multiple times.
 func (s *Session) Close(ctx context.Context) error {
 	s.mu.Lock()
 	if s.closed {
@@ -239,14 +248,25 @@ func (s *Session) Close(ctx context.Context) error {
 	}
 	s.closed = true
 	established := s.established
+	activeCloser := s.activeCloser
+	s.activeCloser = nil
+	s.activeStream = false
 	s.inTransaction = false
+	headers := cloneStringMap(s.headers)
 	s.mu.Unlock()
+
+	if activeCloser != nil {
+		_ = activeCloser.Close()
+	}
 
 	if !established || s.client.closed.Load() {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if len(headers) > 0 {
+		ctx = withSessionCloseHeaders(ctx, headers)
 	}
 	return s.client.transport.CloseSession(ctx, s.id)
 }
@@ -314,13 +334,14 @@ func (s *Session) sendExecute(
 		db = s.initialDB
 	}
 
-	// Read-only sessions use HTTP GET for read-only queries, and POST for
-	// transaction control statements like BEGIN READ ONLY / COMMIT / ROLLBACK.
+	// Read-only sessions send statements via HTTP GET so the server rejects
+	// DDL/DML writes with READ_ONLY; Tx explicitly overrides with WithReadWrite()
+	// for transaction control statements (BEGIN READ ONLY / COMMIT / ROLLBACK / SAVEPOINT).
 	effectiveRO := s.readOnly
 	if readOnlyOverride != nil {
 		effectiveRO = *readOnlyOverride
 	}
-	useGet := effectiveRO && isReadOnlyQuery(sqlText)
+	useGet := effectiveRO
 
 	req := &ExecuteRequest{
 		Database: db,
@@ -351,18 +372,23 @@ func (s *Session) sendExecute(
 		s.inTransaction = *resp.InTransaction
 	}
 	if trackStream && resp.Body != nil {
-		s.activeStream = true
-		resp.Body = &sessionStreamGuard{
+		guard := &sessionStreamGuard{
 			ReadCloser: resp.Body,
 			session:    s,
 		}
+		s.activeStream = true
+		s.activeCloser = guard
+		resp.Body = guard
 	}
 	return resp, nil
 }
 
-func (s *Session) releaseStream() {
+func (s *Session) releaseStream(guard io.Closer) {
 	s.mu.Lock()
-	s.activeStream = false
+	if s.activeCloser == guard {
+		s.activeCloser = nil
+		s.activeStream = false
+	}
 	s.mu.Unlock()
 }
 
@@ -374,7 +400,7 @@ type sessionStreamGuard struct {
 
 func (g *sessionStreamGuard) Close() error {
 	err := g.ReadCloser.Close()
-	g.once.Do(g.session.releaseStream)
+	g.once.Do(func() { g.session.releaseStream(g) })
 	return err
 }
 

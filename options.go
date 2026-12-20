@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -635,9 +636,25 @@ func ParseDSN(dsn string) (*Options, error) {
 	var tlsOpts TLSOptions
 	tlsTouched := useHTTPS
 	tlsOpts.Enabled = useHTTPS
+	var sslExplicit *bool
 
 	q := u.Query()
-	for rawKey, vals := range q {
+	keys := make([]string, 0, len(q))
+	for k := range q {
+		keys = append(keys, k)
+	}
+	// Process aliases before canonical snake_case keys deterministically so
+	// canonical parameters always win over aliases regardless of map order.
+	sort.Slice(keys, func(i, j int) bool {
+		ci := isCanonicalDSNKey(keys[i])
+		cj := isCanonicalDSNKey(keys[j])
+		if ci != cj {
+			return !ci
+		}
+		return keys[i] < keys[j]
+	})
+	for _, rawKey := range keys {
+		vals := q[rawKey]
 		if len(vals) == 0 {
 			continue
 		}
@@ -654,24 +671,25 @@ func ParseDSN(dsn string) (*Options, error) {
 			if err != nil {
 				return nil, err
 			}
+			if useHTTPS && !b {
+				return nil, fmt.Errorf("%w: conflicting HTTPS scheme with %s=false", ErrInvalidConfig, rawKey)
+			}
+			sslExplicit = &b
 			tlsOpts.Enabled = b
 			tlsTouched = tlsTouched || b
 		case "sslca", "tls_ca", "ssl_ca":
 			tlsOpts.CAFile = val
 			if val != "" {
-				tlsOpts.Enabled = true
 				tlsTouched = true
 			}
 		case "sslcert", "tls_cert", "ssl_cert":
 			tlsOpts.ClientCertFile = val
 			if val != "" {
-				tlsOpts.Enabled = true
 				tlsTouched = true
 			}
 		case "sslkey", "tls_key", "ssl_key":
 			tlsOpts.ClientKeyFile = val
 			if val != "" {
-				tlsOpts.Enabled = true
 				tlsTouched = true
 			}
 		case "sslverify", "ssl_verify":
@@ -712,6 +730,13 @@ func ParseDSN(dsn string) (*Options, error) {
 		default:
 			return nil, fmt.Errorf("%w: unknown DSN parameter %q", ErrInvalidConfig, rawKey)
 		}
+	}
+
+	if tlsOpts.CAFile != "" || tlsOpts.ClientCertFile != "" || tlsOpts.ClientKeyFile != "" {
+		if sslExplicit != nil && !*sslExplicit {
+			return nil, fmt.Errorf("%w: conflicting DSN options: ssl=false cannot be combined with ssl_ca/ssl_cert/ssl_key", ErrInvalidConfig)
+		}
+		tlsOpts.Enabled = true
 	}
 
 	if tlsTouched {
@@ -815,6 +840,17 @@ func splitHostList(s string) []string {
 	}
 	out = append(out, strings.TrimSpace(s[start:]))
 	return out
+}
+
+func isCanonicalDSNKey(raw string) bool {
+	switch strings.ToLower(raw) {
+	case "user", "password", "database", "ssl", "ssl_ca", "ssl_cert", "ssl_key",
+		"ssl_verify", "connect_timeout", "query_timeout", "session_timeout",
+		"read_only", "path_prefix", "client_name":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseBoolOption(key, val string) (bool, error) {
@@ -1129,6 +1165,7 @@ type TxOption func(*txConfig)
 type txConfig struct {
 	database            string
 	readOnly            *bool
+	isolation           string
 	sessionTimeout      time.Duration
 	timeout             time.Duration
 	headers             map[string]string
@@ -1168,6 +1205,16 @@ func WithTxReadWrite() TxOption {
 	return func(c *txConfig) {
 		v := false
 		c.readOnly = &v
+	}
+}
+
+// WithTxIsolation requests an explicit transaction isolation level.
+// CoordinatorDB implements MVCC Snapshot Isolation ("REPEATABLE READ",
+// "SNAPSHOT", or "DEFAULT"); unsupported levels such as "SERIALIZABLE"
+// return [ErrInvalidConfig] instead of silently downgrading.
+func WithTxIsolation(level string) TxOption {
+	return func(c *txConfig) {
+		c.isolation = level
 	}
 }
 

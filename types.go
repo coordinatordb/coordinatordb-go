@@ -82,8 +82,9 @@ func ParseColumnType(name, rawType string) ColumnType {
 			current = unwrapType(current)
 		case hasTypeWrapper(current, "SimpleAggregateFunction"):
 			inner := unwrapType(current)
-			if comma := findTopLevelComma(inner); comma >= 0 {
-				current = strings.TrimSpace(inner[comma+1:])
+			parts := splitTopLevelCommas(inner)
+			if len(parts) >= 2 {
+				current = strings.TrimSpace(parts[len(parts)-1])
 			} else {
 				goto doneUnwrap
 			}
@@ -232,6 +233,28 @@ doneUnwrap:
 				ct.TupleTypes = append(ct.TupleTypes, ParseColumnType(tName, tType))
 			}
 		}
+	case "NESTED":
+		ct.BaseType = "Nested"
+		if args != "" {
+			parts := splitTopLevelCommas(args)
+			ct.TupleTypes = make([]ColumnType, 0, len(parts))
+			for _, part := range parts {
+				tName, tType := parseTupleElementDecl(part)
+				ct.TupleTypes = append(ct.TupleTypes, ParseColumnType(tName, tType))
+			}
+		}
+	case "QBIT":
+		ct.BaseType = "QBit"
+		if args != "" {
+			elemDecl := args
+			if comma := findTopLevelComma(args); comma >= 0 {
+				elemDecl = strings.TrimSpace(args[:comma])
+			}
+			if elemDecl != "" {
+				elem := ParseColumnType("", elemDecl)
+				ct.ElementType = &elem
+			}
+		}
 	}
 
 	return ct
@@ -307,24 +330,26 @@ func extractTypeArgs(s string) string {
 
 func findTopLevelComma(s string) int {
 	depth := 0
-	inQuote := false
+	var quote byte
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if inQuote {
+		if quote != 0 {
 			if c == '\\' && i+1 < len(s) {
 				i++
-			} else if c == '\'' {
-				inQuote = false
+			} else if c == quote {
+				quote = 0
 			}
 			continue
 		}
 		switch c {
-		case '\'':
-			inQuote = true
+		case '\'', '`', '"':
+			quote = c
 		case '(':
 			depth++
 		case ')':
-			depth--
+			if depth > 0 {
+				depth--
+			}
 		case ',':
 			if depth == 0 {
 				return i
@@ -337,21 +362,21 @@ func findTopLevelComma(s string) int {
 func splitTopLevelCommas(s string) []string {
 	var parts []string
 	depth := 0
-	inQuote := false
+	var quote byte
 	start := 0
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if inQuote {
+		if quote != 0 {
 			if c == '\\' && i+1 < len(s) {
 				i++
-			} else if c == '\'' {
-				inQuote = false
+			} else if c == quote {
+				quote = 0
 			}
 			continue
 		}
 		switch c {
-		case '\'':
-			inQuote = true
+		case '\'', '`', '"':
+			quote = c
 		case '(':
 			depth++
 		case ')':
@@ -369,14 +394,45 @@ func splitTopLevelCommas(s string) []string {
 	return parts
 }
 
-// parseTupleElementDecl handles both anonymous ("String") and named ("x Int64") tuple elements.
+// parseTupleElementDecl handles anonymous ("String"), plain named ("x Int64"),
+// and backtick/double-quoted named ("`a b` Int8") tuple elements.
 func parseTupleElementDecl(decl string) (string, string) {
 	trimmed := strings.TrimSpace(decl)
-	// Named element has a space before any '(' (e.g. "x Int64" or "`a` Array(Int64)").
+	if trimmed == "" {
+		return "", ""
+	}
+	if trimmed[0] == '`' || trimmed[0] == '"' {
+		q := trimmed[0]
+		var sb strings.Builder
+		i := 1
+		for i < len(trimmed) {
+			c := trimmed[i]
+			if c == '\\' && i+1 < len(trimmed) {
+				sb.WriteByte(trimmed[i+1])
+				i += 2
+				continue
+			}
+			if c == q {
+				if i+1 < len(trimmed) && trimmed[i+1] == q {
+					sb.WriteByte(q)
+					i += 2
+					continue
+				}
+				rest := strings.TrimSpace(trimmed[i+1:])
+				if rest != "" {
+					return sb.String(), rest
+				}
+				break
+			}
+			sb.WriteByte(c)
+			i++
+		}
+		return "", trimmed
+	}
 	open := strings.IndexByte(trimmed, '(')
 	space := strings.IndexAny(trimmed, " \t")
 	if space > 0 && (open < 0 || space < open) {
-		name := strings.Trim(strings.TrimSpace(trimmed[:space]), "`\"")
+		name := strings.TrimSpace(trimmed[:space])
 		rest := strings.TrimSpace(trimmed[space+1:])
 		if rest != "" {
 			return name, rest
@@ -533,16 +589,40 @@ type Decimal struct {
 	raw string
 }
 
-// ParseDecimal validates and constructs a [Decimal] from a base-10 decimal string.
+// ParseDecimal validates and constructs a [Decimal] from a strict base-10
+// fixed-point decimal string (rejecting fractions like "1/3" and scientific notation).
 func ParseDecimal(s string) (Decimal, error) {
 	trimmed := strings.TrimSpace(s)
-	if trimmed == "" {
-		return Decimal{}, fmt.Errorf("coordinatordb: empty Decimal string")
-	}
-	if _, ok := new(big.Rat).SetString(trimmed); !ok {
+	if !isStrictFixedPointDecimal(trimmed) {
 		return Decimal{}, fmt.Errorf("coordinatordb: invalid Decimal %q", s)
 	}
 	return Decimal{raw: trimmed}, nil
+}
+
+func isStrictFixedPointDecimal(s string) bool {
+	if s == "" {
+		return false
+	}
+	i := 0
+	if s[0] == '+' || s[0] == '-' {
+		i = 1
+	}
+	if i >= len(s) {
+		return false
+	}
+	digits := 0
+	dotSeen := false
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' && !dotSeen {
+			dotSeen = true
+		} else {
+			return false
+		}
+	}
+	return digits > 0
 }
 
 // MustDecimal parses s as a [Decimal] and panics if invalid.

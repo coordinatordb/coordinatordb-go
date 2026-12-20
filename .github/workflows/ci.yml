@@ -42,6 +42,15 @@ jobs:
             exit 1
           fi
           go vet ./...
+          python3 -c '
+          import json
+          for p in ("spec/error_codes.json", "spec/formats.json", "spec/conformance.json"):
+              data = json.load(open(p, encoding="utf-8"))
+              assert data.get("spec_version"), f"{p} missing spec_version"
+          '
+          if [ -d "../database" ]; then
+            python3 spec/generate.py --check
+          fi
 
       - name: Install CoordinatorDB binary for live integration tests
         run: |

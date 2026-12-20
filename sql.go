@@ -68,7 +68,7 @@ func isResultQuery(sqlText string) bool {
 	if _, ok := resultOnlyKeywords[kw]; ok {
 		return true
 	}
-	if kw == "INSERT" || kw == "UPDATE" || kw == "DELETE" {
+	if kw == "INSERT" || kw == "REPLACE" || kw == "UPDATE" || kw == "DELETE" || kw == "MERGE" {
 		return containsTopLevelKeyword(sqlText, "RETURNING")
 	}
 	return false
@@ -117,6 +117,11 @@ func parseUseDatabase(sqlText string) (string, bool) {
 		var sb strings.Builder
 		for end < n {
 			c := sqlText[end]
+			if c == '\\' && end+1 < n {
+				sb.WriteByte(sqlText[end+1])
+				end += 2
+				continue
+			}
 			if c == quote {
 				if end+1 < n && sqlText[end+1] == quote {
 					sb.WriteByte(quote)
@@ -150,11 +155,124 @@ func parseUseDatabase(sqlText string) (string, bool) {
 
 // hasTrailingFormatClause reports whether sqlText already ends with FORMAT <fmt>.
 func hasTrailingFormatClause(sqlText string) bool {
-	tokens := extractTrailingWordTokens(sqlText)
+	return trailingFormatClauseStart(sqlText) >= 0
+}
+
+// trailingFormatClauseStart returns the exact byte offset in sqlText of a trailing
+// "FORMAT <format_name>" clause, or -1 if absent. Avoids false positives on table
+// aliases like "SELECT * FROM format t" or "INSERT INTO format t".
+func trailingFormatClauseStart(sqlText string) int {
+	tokens := extractTopLevelTokenSpans(sqlText)
 	if len(tokens) < 2 {
-		return false
+		return -1
 	}
-	return strings.EqualFold(tokens[len(tokens)-2], "FORMAT")
+	fmtTok := tokens[len(tokens)-2]
+	if !strings.EqualFold(fmtTok.text, "FORMAT") {
+		return -1
+	}
+	if len(tokens) >= 3 {
+		prev := strings.ToUpper(tokens[len(tokens)-3].text)
+		if prev == "FROM" || prev == "JOIN" || prev == "INTO" || prev == "TABLE" || prev == "SELECT" || prev == "," {
+			return -1
+		}
+	}
+	nameTok := tokens[len(tokens)-1]
+	if len(nameTok.text) == 0 || !isSQLWordStart(nameTok.text[0]) {
+		return -1
+	}
+	return fmtTok.start
+}
+
+type sqlTokenSpan struct {
+	text  string
+	start int
+}
+
+func extractTopLevelTokenSpans(sqlText string) []sqlTokenSpan {
+	var tokens []sqlTokenSpan
+	n := len(sqlText)
+	i := 0
+	depth := 0
+	for i < n {
+		i = skipWhitespaceAndComments(sqlText, i, n)
+		if i >= n {
+			break
+		}
+		c := sqlText[i]
+		if c == ';' {
+			i++
+			continue
+		}
+		if c == '(' {
+			depth++
+			if depth == 1 {
+				tokens = append(tokens, sqlTokenSpan{text: "(", start: i})
+			}
+			i++
+		} else if c == ')' {
+			if depth > 0 {
+				depth--
+			}
+			if depth == 0 {
+				tokens = append(tokens, sqlTokenSpan{text: ")", start: i})
+			}
+			i++
+		} else if c == '\'' || c == '"' || c == '`' {
+			end := skipQuoted(sqlText, i, n, c)
+			if depth == 0 {
+				tokens = append(tokens, sqlTokenSpan{text: sqlText[i:end], start: i})
+			}
+			i = end
+		} else if c == '$' {
+			if tagEnd := matchDollarTag(sqlText, i, n); tagEnd > 0 {
+				end := skipDollarQuoted(sqlText, i, tagEnd, n)
+				if depth == 0 {
+					tokens = append(tokens, sqlTokenSpan{text: sqlText[i:end], start: i})
+				}
+				i = end
+			} else {
+				if depth == 0 {
+					tokens = append(tokens, sqlTokenSpan{text: "$", start: i})
+				}
+				i++
+			}
+		} else if isSQLWordStart(c) {
+			word := readSQLWord(sqlText, i, n)
+			if depth == 0 {
+				tokens = append(tokens, sqlTokenSpan{text: word, start: i})
+			}
+			i += len(word)
+		} else {
+			if depth == 0 {
+				tokens = append(tokens, sqlTokenSpan{text: sqlText[i : i+1], start: i})
+			}
+			i++
+		}
+	}
+	return tokens
+}
+
+func unquoteSQLIdentifier(raw string) string {
+	if len(raw) < 2 || (raw[0] != '"' && raw[0] != '`') || raw[len(raw)-1] != raw[0] {
+		return raw
+	}
+	quote := raw[0]
+	var sb strings.Builder
+	for i := 1; i < len(raw)-1; i++ {
+		c := raw[i]
+		if c == '\\' && i+1 < len(raw)-1 {
+			sb.WriteByte(raw[i+1])
+			i++
+			continue
+		}
+		if c == quote && i+1 < len(raw)-1 && raw[i+1] == quote {
+			sb.WriteByte(quote)
+			i++
+			continue
+		}
+		sb.WriteByte(c)
+	}
+	return sb.String()
 }
 
 // prepareForFormat appends "\nFORMAT <format>" to result-producing statements
@@ -198,8 +316,8 @@ func splitPlaceholders(sqlText string) []string {
 		switch {
 		case c == '-' && i+1 < n && sqlText[i+1] == '-':
 			i = skipLineComment(sqlText, i+2, n)
-		case c == '#':
-			i = skipLineComment(sqlText, i+1, n)
+		case c == '#' && i+1 < n && (sqlText[i+1] == '!' || sqlText[i+1] == ' '):
+			i = skipLineComment(sqlText, i+2, n)
 		case c == '/' && i+1 < n && sqlText[i+1] == '*':
 			i = skipBlockComment(sqlText, i+2, n)
 		case c == '\'' || c == '"' || c == '`':
@@ -1093,8 +1211,8 @@ func skipWhitespaceAndComments(sqlText string, i, n int) int {
 			i++
 		} else if c == '-' && i+1 < n && sqlText[i+1] == '-' {
 			i = skipLineComment(sqlText, i+2, n)
-		} else if c == '#' {
-			i = skipLineComment(sqlText, i+1, n)
+		} else if c == '#' && i+1 < n && (sqlText[i+1] == '!' || sqlText[i+1] == ' ') {
+			i = skipLineComment(sqlText, i+2, n)
 		} else if c == '/' && i+1 < n && sqlText[i+1] == '*' {
 			i = skipBlockComment(sqlText, i+2, n)
 		} else {
@@ -1137,7 +1255,9 @@ func skipQuoted(sqlText string, start, n int, quote byte) int {
 	i := start + 1
 	for i < n {
 		c := sqlText[i]
-		if c == '\\' && quote == '\'' && i+1 < n {
+		// CoordinatorDB's lexer interprets backslash escapes in single-quoted
+		// strings as well as double-quoted and backtick-quoted identifiers.
+		if c == '\\' && i+1 < n {
 			i += 2
 			continue
 		}
@@ -1154,18 +1274,13 @@ func skipQuoted(sqlText string, start, n int, quote byte) int {
 }
 
 // matchDollarTag checks if sqlText[start:] begins with $$ or $tag$ (where tag
-// matches [A-Za-z_][A-Za-z0-9_]*). Returns the index just after the closing '$', or 0.
+// matches [A-Za-z0-9_]*, mirroring database/crates/coordinator-sql/src/token.rs::heredoc_tag_len).
+// Returns the index just after the closing '$', or 0.
 func matchDollarTag(sqlText string, start, n int) int {
 	if start >= n || sqlText[start] != '$' {
 		return 0
 	}
-	if start+1 < n && sqlText[start+1] == '$' {
-		return start + 2
-	}
-	if start+1 >= n || !isSQLWordStart(sqlText[start+1]) {
-		return 0
-	}
-	i := start + 2
+	i := start + 1
 	for i < n && isSQLWordPart(sqlText[i]) {
 		i++
 	}
