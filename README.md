@@ -19,18 +19,6 @@
 
 The Go client and `database/sql` driver for CoordinatorDB. It uses only the Go standard library (Go 1.21+) and connects over CoordinatorDB's [HTTP SQL API](https://coordinatordb.com/docs/server/http-api).
 
-## Features
-
-- **Zero external dependencies**: built on `net/http`, `database/sql/driver`, and `crypto/tls`.
-- **Typed native API and generics**: `Options`, `Auth`, `TLSOptions` (custom CA and mTLS), `RetryPolicy`, all 22 `Format*` constants, all 145 `ErrCode*` constants, and `QueryAll[T]` / `QueryOne[T]` / `CollectRows[T]` / `Null[T]` over `Querier` (`*Client`, `*Session`, `*Tx`).
-- **O(1)-memory streaming**: lazy TSV row streaming (`tsv_with_column_names_and_types`), streaming `PrepareBatch` over `io.Pipe` to avoid `TOO_MANY_PARTS` on `MergeColumns` tables, and `Export` / `InsertReader` for Parquet, Arrow IPC, JSON Lines, CSV, XLSX, and other formats.
-- **Stateful HTTP sessions and MVCC transactions**: `NewSession`, `BeginTx`, `Tx`, and `database/sql` `BeginTx` with `REPEATABLE READ` Snapshot Isolation, read-your-own-writes, savepoints, `BEGIN READ ONLY`, `WithTxRetries`, `USE <db>`, temporary tables, and `PREPARE`/`EXECUTE`.
-- **Exact type handling**: fixed-point `Decimal` (including `Decimal(38, 10)`), `BigInt` (`Int128`–`UInt256`), `UInt64`, `UUID`, `Date`, `DateTime64` with time zones, `IPv4`/`IPv6` (`netip.Addr`), `Array(T)`, `Map(K, V)`, `Tuple(...)`, `Nested(...)`, `QBit`, `JSON`, `NaN`/`±Inf`, and lossless binary `[]byte`.
-- **Standard `database/sql` driver**: compatible with `sql.Open("coordinatordb", dsn)`, `stdlib.OpenDB(opts)`, `sqlx`, `goose`, and standard connection pools.
-- **Pluggable transport and shared contract**: wrap the HTTP transport via `Options.WrapTransport` or `NewHTTPTransport(opts)` for tracing, metrics, retries, or testing. The language-neutral specification lives in [`spec/CLIENT_CONTRACT.md`](spec/CLIENT_CONTRACT.md).
-
----
-
 ## Installation
 
 Requires Go 1.21 or newer:
