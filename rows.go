@@ -25,18 +25,23 @@ const keepAliveDrainLimit = 512
 // Callers must iterate with [Rows.Next], scan values with [Rows.Scan] or
 // [Rows.ScanStruct], check [Rows.Err], and always call [Rows.Close].
 type Rows struct {
-	body     io.ReadCloser
-	tsv      *tsvStreamReader
-	columns  []string
-	colTypes []ColumnType
-	cells    []tsvCell
-	err      error
-	closed   bool
-	eof      bool
-	hasRow   bool
+	body       io.ReadCloser
+	tsv        *tsvStreamReader
+	columns    []string
+	colTypes   []ColumnType
+	cells      []tsvCell
+	rawStrings bool
+	err        error
+	closed     bool
+	eof        bool
+	hasRow     bool
 }
 
 func newRows(body io.ReadCloser, contentType string) (*Rows, error) {
+	return newRowsWithOptions(body, contentType, false)
+}
+
+func newRowsWithOptions(body io.ReadCloser, contentType string, rawStrings bool) (*Rows, error) {
 	// If the server explicitly reported a headerless TSV response, avoid silently
 	// misinterpreting data row 1 as column names.
 	ctLower := strings.ToLower(contentType)
@@ -46,18 +51,19 @@ func newRows(body io.ReadCloser, contentType string) (*Rows, error) {
 		firstLine, err := br.readLine()
 		if errors.Is(err, io.EOF) {
 			_ = body.Close()
-			return &Rows{body: body, eof: true, closed: true}, nil
+			return &Rows{body: body, rawStrings: rawStrings, eof: true, closed: true}, nil
 		}
 		_ = body.Close()
 		if err != nil {
 			return nil, fmt.Errorf("coordinatordb: read response: %w", err)
 		}
-		return nil, fmt.Errorf("coordinatordb: query returned headerless TSV (%q, first line %q); remove explicit FORMAT clause or use Client.Export", contentType, string(firstLine))
+		return nil, fmt.Errorf("coordinatordb: query returned headerless TSV (%q, first line %q); remove explicit FORMAT clause or use Export", contentType, string(firstLine))
 	}
 
 	r := &Rows{
-		body: body,
-		tsv:  newTSVStreamReader(body),
+		body:       body,
+		tsv:        newTSVStreamReader(body),
+		rawStrings: rawStrings,
 	}
 
 	nameLine, err := r.tsv.readLine()
@@ -169,7 +175,7 @@ func (r *Rows) Scan(dest ...any) error {
 		return fmt.Errorf("coordinatordb: expected %d destination argument(s) in Scan, got %d", len(r.colTypes), len(dest))
 	}
 	for i := range dest {
-		if err := scanCell(dest[i], r.cells[i], r.colTypes[i]); err != nil {
+		if err := scanCellOpts(dest[i], r.cells[i], r.colTypes[i], r.rawStrings); err != nil {
 			return fmt.Errorf("coordinatordb: scan column %d (%q, %s): %w", i, r.columns[i], r.colTypes[i].DatabaseType, err)
 		}
 	}
@@ -195,7 +201,7 @@ func (r *Rows) ScanStruct(dst any) error {
 			continue
 		}
 		fv := fieldByIndexAlloc(elem, fi.index)
-		if err := scanCell(fv.Addr().Interface(), r.cells[i], r.colTypes[i]); err != nil {
+		if err := scanCellOpts(fv.Addr().Interface(), r.cells[i], r.colTypes[i], r.rawStrings); err != nil {
 			return fmt.Errorf("coordinatordb: scan column %q (%s) into field %s: %w", col, r.colTypes[i].DatabaseType, fi.name, err)
 		}
 	}
@@ -219,7 +225,7 @@ func (r *Rows) ScanStructByPos(dst any) error {
 	for i := range r.colTypes {
 		fi := mapping.fields[i]
 		fv := fieldByIndexAlloc(elem, fi.index)
-		if err := scanCell(fv.Addr().Interface(), r.cells[i], r.colTypes[i]); err != nil {
+		if err := scanCellOpts(fv.Addr().Interface(), r.cells[i], r.colTypes[i], r.rawStrings); err != nil {
 			return fmt.Errorf("coordinatordb: scan column %d (%q) into field %s: %w", i, r.columns[i], fi.name, err)
 		}
 	}
@@ -233,7 +239,7 @@ func (r *Rows) Values() ([]any, error) {
 	}
 	out := make([]any, len(r.colTypes))
 	for i := range r.colTypes {
-		v, err := decodeCellNatural(r.cells[i], r.colTypes[i])
+		v, err := decodeCellNatural(r.cells[i], r.colTypes[i], r.rawStrings)
 		if err != nil {
 			return nil, fmt.Errorf("coordinatordb: decode column %d (%q): %w", i, r.columns[i], err)
 		}
@@ -255,53 +261,19 @@ func (r *Rows) Map() (map[string]any, error) {
 	return m, nil
 }
 
-// Row is the result of [Client.QueryRow], representing at most one row.
-type Row struct {
-	rows *Rows
-	err  error
-}
-
-// Err returns any error encountered before scanning.
-func (r *Row) Err() error {
-	return r.err
-}
-
-// Scan copies the columns from the single row into dest and closes the stream.
-// Returns [ErrNoRows] if the query returned zero rows.
-func (r *Row) Scan(dest ...any) error {
-	if r.err != nil {
-		return r.err
-	}
-	defer r.rows.Close()
-	if !r.rows.Next() {
-		if err := r.rows.Err(); err != nil {
-			return err
-		}
-		return ErrNoRows
-	}
-	return r.rows.Scan(dest...)
-}
-
-// ScanStruct scans the single row into a struct pointer and closes the stream.
-// Returns [ErrNoRows] if the query returned zero rows.
-func (r *Row) ScanStruct(dst any) error {
-	if r.err != nil {
-		return r.err
-	}
-	defer r.rows.Close()
-	if !r.rows.Next() {
-		if err := r.rows.Err(); err != nil {
-			return err
-		}
-		return ErrNoRows
-	}
-	return r.rows.ScanStruct(dst)
-}
+// Row was removed in v2 in favor of QueryResult.OneMap / FirstMap / One[T] / First[T].
 
 // decodeCellNatural decodes a cell into its natural Go type according to colType.
-func decodeCellNatural(cell tsvCell, colType ColumnType) (any, error) {
+// When rawStrings is true, String and FixedString columns return a copied []byte
+// instead of string for lossless raw binary access.
+func decodeCellNatural(cell tsvCell, colType ColumnType, rawStrings bool) (any, error) {
 	if cell.isNull {
 		return nil, nil
+	}
+	if rawStrings && colType.stringTSVValue {
+		cp := make([]byte, len(cell.data))
+		copy(cp, cell.data)
+		return cp, nil
 	}
 	text := string(cell.data)
 	switch strings.ToUpper(colType.BaseType) {
@@ -352,6 +324,10 @@ func decodeCellNatural(cell tsvCell, colType ColumnType) (any, error) {
 }
 
 func scanCell(dest any, cell tsvCell, colType ColumnType) error {
+	return scanCellOpts(dest, cell, colType, false)
+}
+
+func scanCellOpts(dest any, cell tsvCell, colType ColumnType, rawStrings bool) error {
 	if dest == nil {
 		return errors.New("destination pointer is nil")
 	}
@@ -385,7 +361,7 @@ func scanCell(dest any, cell tsvCell, colType ColumnType) error {
 	// Fast paths for common Go pointer types.
 	switch d := dest.(type) {
 	case *any:
-		v, err := decodeCellNatural(cell, colType)
+		v, err := decodeCellNatural(cell, colType, rawStrings)
 		if err != nil {
 			return err
 		}

@@ -85,7 +85,7 @@ type Options struct {
 	//
 	// Note: if Addr includes a URL path (e.g. "https://proxy.example.com/cdb"),
 	// it is treated as PathPrefix when PathPrefix is empty; use [ParseDSN] /
-	// [OpenDSN] when passing a "/database" DSN path.
+	// [Connect] when passing a "/database" DSN path.
 	Addr string
 
 	// Addrs specifies multiple CoordinatorDB cluster endpoints for automatic
@@ -114,13 +114,21 @@ type Options struct {
 	QueryTimeout time.Duration
 
 	// SessionTimeout is the default server-side idle timeout for stateful HTTP
-	// sessions created by [Client.NewSession], [Client.BeginTx], [Client.Tx],
-	// and [database/sql.DB.BeginTx]. Defaults to [DefaultSessionTimeout] (60s).
+	// sessions created by [Client.Session], [Client.OpenSession],
+	// [Client.Transaction], [Client.BeginTransaction], and
+	// [database/sql.DB.BeginTx]. Defaults to [DefaultSessionTimeout] (60s).
 	SessionTimeout time.Duration
 
 	// ReadOnly forces queries to execute over HTTP GET (and transactions to use
 	// BEGIN READ ONLY) so CoordinatorDB enforces read-only execution.
 	ReadOnly bool
+
+	// RawStrings decodes String and FixedString(N) columns as lossless []byte
+	// in dynamic value APIs ([QueryResult.Values], [QueryResult.Map],
+	// [QueryResult.AllMaps], [QueryResult.OneMap], [QueryResult.FirstMap],
+	// [QueryResult.Scalar], and scanning into *any). Can also be toggled per
+	// scoped clone via [Client.WithRawStrings] or per call via [WithRawStrings].
+	RawStrings bool
 
 	// PathPrefix is an optional URL path prefix when CoordinatorDB is mounted
 	// behind an HTTPS reverse proxy (for example "/coordinatordb").
@@ -163,6 +171,11 @@ type Options struct {
 	// Options.Transport or the built-in HTTP transport) for middleware such as
 	// OpenTelemetry tracing, metrics, logging, or custom retry logic.
 	WrapTransport func(Transport) Transport
+
+	// Hooks registers lifecycle observability callbacks invoked before requests,
+	// after successful responses, and on errors. Additional hooks can be attached
+	// immutably via [Client.WithHook].
+	Hooks []Hooks
 }
 
 // Clone returns a deep copy of Options.
@@ -200,6 +213,9 @@ func (o *Options) Clone() *Options {
 		retryCopy := *o.Retry
 		cp.Retry = &retryCopy
 	}
+	if o.Hooks != nil {
+		cp.Hooks = append([]Hooks(nil), o.Hooks...)
+	}
 	return &cp
 }
 
@@ -229,6 +245,7 @@ type normalizedConfig struct {
 	queryTimeout    time.Duration
 	sessionTimeout  time.Duration
 	readOnly        bool
+	rawStrings      bool
 	pathPrefix      string
 	clientName      string
 	headers         map[string]string
@@ -357,6 +374,7 @@ func (o *Options) normalize() (*normalizedConfig, error) {
 		queryTimeout:    opts.QueryTimeout,
 		sessionTimeout:  sessionTimeout,
 		readOnly:        opts.ReadOnly,
+		rawStrings:      opts.RawStrings,
 		pathPrefix:      primary.pathPrefix,
 		clientName:      clientName,
 		headers:         opts.Headers,
@@ -904,23 +922,28 @@ func parseSessionTimeoutOption(key, val string) (time.Duration, error) {
 // HTTP param_<name> query parameters (matching {name:Type}, :name, or @name).
 type Params map[string]any
 
-// QueryOption customizes a single query, exec, or export call.
+// RequestOption customizes a single [Executor.Query], [Executor.Exec], or
+// [Executor.Export] call.
 //
 // Type "coordinatordb.With" in your editor to inspect all available options.
-type QueryOption func(*queryConfig)
+type RequestOption func(*requestConfig)
 
-type queryConfig struct {
-	database string
-	readOnly *bool
-	params   map[string]any
-	headers  map[string]string
-	args     []any
-	timeout  time.Duration
-	format   Format
+// QueryOption is an alias for [RequestOption].
+type QueryOption = RequestOption
+
+type requestConfig struct {
+	database   string
+	readOnly   *bool
+	rawStrings *bool
+	params     map[string]any
+	headers    map[string]string
+	args       []any
+	timeout    time.Duration
+	format     Format
 }
 
-func applyQueryOptions(opts []QueryOption) queryConfig {
-	var cfg queryConfig
+func applyRequestOptions(opts []RequestOption) requestConfig {
+	var cfg requestConfig
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -930,16 +953,16 @@ func applyQueryOptions(opts []QueryOption) queryConfig {
 }
 
 // WithDatabase overrides the target database for a single request.
-func WithDatabase(database string) QueryOption {
-	return func(c *queryConfig) {
+func WithDatabase(database string) RequestOption {
+	return func(c *requestConfig) {
 		c.database = database
 	}
 }
 
 // WithReadOnly executes the statement over HTTP GET so CoordinatorDB enforces
 // read-only semantics (rejecting writes or DDL with [ErrCodeReadOnly]).
-func WithReadOnly() QueryOption {
-	return func(c *queryConfig) {
+func WithReadOnly() RequestOption {
+	return func(c *requestConfig) {
 		v := true
 		c.readOnly = &v
 	}
@@ -947,8 +970,8 @@ func WithReadOnly() QueryOption {
 
 // WithReadWrite explicitly sends the statement over HTTP POST, overriding
 // [Options.ReadOnly] for a single request.
-func WithReadWrite() QueryOption {
-	return func(c *queryConfig) {
+func WithReadWrite() RequestOption {
+	return func(c *requestConfig) {
 		v := false
 		c.readOnly = &v
 	}
@@ -956,8 +979,8 @@ func WithReadWrite() QueryOption {
 
 // WithParam binds a single named SQL parameter (for {name:Type}, :name, or @name).
 // Values are passed natively via CoordinatorDB's param_<name> HTTP parameter.
-func WithParam(name string, value any) QueryOption {
-	return func(c *queryConfig) {
+func WithParam(name string, value any) RequestOption {
+	return func(c *requestConfig) {
 		if c.params == nil {
 			c.params = make(map[string]any, 4)
 		}
@@ -966,8 +989,8 @@ func WithParam(name string, value any) QueryOption {
 }
 
 // WithParams binds multiple named SQL parameters from a [Params] map.
-func WithParams(params Params) QueryOption {
-	return func(c *queryConfig) {
+func WithParams(params Params) RequestOption {
+	return func(c *requestConfig) {
 		if len(params) == 0 {
 			return
 		}
@@ -982,8 +1005,8 @@ func WithParams(params Params) QueryOption {
 
 // WithHeader adds an extra HTTP header to a single request (for example
 // reverse-proxy auth headers or distributed tracing headers like traceparent).
-func WithHeader(key, value string) QueryOption {
-	return func(c *queryConfig) {
+func WithHeader(key, value string) RequestOption {
+	return func(c *requestConfig) {
 		if c.headers == nil {
 			c.headers = make(map[string]string, 2)
 		}
@@ -992,8 +1015,8 @@ func WithHeader(key, value string) QueryOption {
 }
 
 // WithHeaders adds multiple extra HTTP headers to a single request.
-func WithHeaders(headers map[string]string) QueryOption {
-	return func(c *queryConfig) {
+func WithHeaders(headers map[string]string) RequestOption {
+	return func(c *requestConfig) {
 		if len(headers) == 0 {
 			return
 		}
@@ -1007,34 +1030,169 @@ func WithHeaders(headers map[string]string) QueryOption {
 }
 
 // WithArgs binds positional ? placeholders safely as CoordinatorDB SQL literals.
-func WithArgs(args ...any) QueryOption {
-	return func(c *queryConfig) {
+func WithArgs(args ...any) RequestOption {
+	return func(c *requestConfig) {
 		c.args = append(c.args, args...)
 	}
 }
 
 // WithTimeout sets a per-request execution timeout in addition to the caller's context.
-func WithTimeout(d time.Duration) QueryOption {
-	return func(c *queryConfig) {
+func WithTimeout(d time.Duration) RequestOption {
+	return func(c *requestConfig) {
 		c.timeout = d
 	}
 }
 
-// WithFormat overrides the CoordinatorDB output format for raw streaming queries.
-// Note: [Client.Query] requires [FormatTSVWithNamesAndTypes]; use [Client.Export]
-// to stream other formats such as Parquet, Arrow, CSV, or JSON Lines.
-func WithFormat(format Format) QueryOption {
-	return func(c *queryConfig) {
+// WithFormat overrides the CoordinatorDB output format for raw statements.
+// Note: [Executor.Query] requires [FormatTSVWithNamesAndTypes]; use
+// [Executor.Export] to stream other formats such as Parquet, Arrow, CSV,
+// or JSON Lines.
+func WithFormat(format Format) RequestOption {
+	return func(c *requestConfig) {
 		c.format = format
 	}
 }
 
-// BatchOption configures a streaming [Batch] created via [Client.PrepareBatch]
-// or [Session.PrepareBatch].
+// WithRawStrings decodes String and FixedString(N) columns as lossless []byte
+// in dynamic value APIs for a single query (defaults to true when called
+// without arguments). Pass false to override a [Client.WithRawStrings] scope.
+func WithRawStrings(raw ...bool) RequestOption {
+	v := true
+	if len(raw) > 0 {
+		v = raw[0]
+	}
+	return func(c *requestConfig) {
+		val := v
+		c.rawStrings = &val
+	}
+}
+
+// InsertOption configures an [Executor.Insert] call.
+type InsertOption func(*insertConfig)
+
+type insertConfig struct {
+	database  string
+	format    Format
+	columns   []string
+	params    map[string]any
+	headers   map[string]string
+	timeout   time.Duration
+	batchSize int
+	readOnly  *bool
+}
+
+func applyInsertOptions(opts []InsertOption) insertConfig {
+	var cfg insertConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+// WithInsertFormat selects the input [Format] for [Executor.Insert].
+// Required when inserting raw formatted payloads (io.Reader, []byte, string);
+// defaults to [FormatSQLValues] for row slices ([][]any, structs, maps).
+func WithInsertFormat(format Format) InsertOption {
+	return func(c *insertConfig) {
+		c.format = format
+	}
+}
+
+// WithInsertColumns specifies an explicit target column list for [Executor.Insert].
+// Every column name is quoted safely via [QuoteIdentifier].
+func WithInsertColumns(columns ...string) InsertOption {
+	return func(c *insertConfig) {
+		c.columns = append([]string(nil), columns...)
+	}
+}
+
+// WithInsertDatabase overrides the target database for a single [Executor.Insert].
+func WithInsertDatabase(database string) InsertOption {
+	return func(c *insertConfig) {
+		c.database = database
+	}
+}
+
+// WithInsertTimeout sets a per-request timeout for [Executor.Insert].
+func WithInsertTimeout(d time.Duration) InsertOption {
+	return func(c *insertConfig) {
+		c.timeout = d
+	}
+}
+
+// WithInsertHeader adds an extra HTTP header to an [Executor.Insert] request.
+func WithInsertHeader(key, value string) InsertOption {
+	return func(c *insertConfig) {
+		if c.headers == nil {
+			c.headers = make(map[string]string, 2)
+		}
+		c.headers[key] = value
+	}
+}
+
+// WithInsertHeaders adds multiple extra HTTP headers to an [Executor.Insert] request.
+func WithInsertHeaders(headers map[string]string) InsertOption {
+	return func(c *insertConfig) {
+		if len(headers) == 0 {
+			return
+		}
+		if c.headers == nil {
+			c.headers = make(map[string]string, len(headers))
+		}
+		for k, v := range headers {
+			c.headers[k] = v
+		}
+	}
+}
+
+// WithInsertParam binds a single named SQL parameter on an [Executor.Insert] request.
+func WithInsertParam(name string, value any) InsertOption {
+	return func(c *insertConfig) {
+		if c.params == nil {
+			c.params = make(map[string]any, 2)
+		}
+		c.params[name] = value
+	}
+}
+
+// WithInsertParams binds multiple named SQL parameters on an [Executor.Insert] request.
+func WithInsertParams(params Params) InsertOption {
+	return func(c *insertConfig) {
+		if len(params) == 0 {
+			return
+		}
+		if c.params == nil {
+			c.params = make(map[string]any, len(params))
+		}
+		for k, v := range params {
+			c.params[k] = v
+		}
+	}
+}
+
+// WithInsertBatchSize configures auto-flush batch chunking when inserting row slices.
+func WithInsertBatchSize(rows int) InsertOption {
+	return func(c *insertConfig) {
+		c.batchSize = rows
+	}
+}
+
+// WithInsertReadWrite overrides [Options.ReadOnly] for a single [Executor.Insert].
+func WithInsertReadWrite() InsertOption {
+	return func(c *insertConfig) {
+		v := false
+		c.readOnly = &v
+	}
+}
+
+// BatchOption configures a streaming [Batch] created via [Executor.Batch].
 type BatchOption func(*batchConfig)
 
 type batchConfig struct {
 	database  string
+	columns   []string
 	batchSize int
 	timeout   time.Duration
 	format    Format
@@ -1057,6 +1215,14 @@ func applyBatchOptions(opts []BatchOption) batchConfig {
 func WithBatchDatabase(database string) BatchOption {
 	return func(c *batchConfig) {
 		c.database = database
+	}
+}
+
+// WithBatchColumns specifies target column names when opening a [Batch] with a
+// table name target. Column names are safely quoted via [QuoteIdentifier].
+func WithBatchColumns(columns ...string) BatchOption {
+	return func(c *batchConfig) {
+		c.columns = append([]string(nil), columns...)
 	}
 }
 
@@ -1096,8 +1262,23 @@ func WithBatchHeader(key, value string) BatchOption {
 	}
 }
 
+// WithBatchHeaders adds multiple extra HTTP headers to batch INSERT requests.
+func WithBatchHeaders(headers map[string]string) BatchOption {
+	return func(c *batchConfig) {
+		if len(headers) == 0 {
+			return
+		}
+		if c.headers == nil {
+			c.headers = make(map[string]string, len(headers))
+		}
+		for k, v := range headers {
+			c.headers[k] = v
+		}
+	}
+}
+
 // SessionOption configures a stateful server-side HTTP [Session] created via
-// [Client.NewSession].
+// [Client.Session] or [Client.OpenSession].
 type SessionOption func(*sessionConfig)
 
 type sessionConfig struct {
@@ -1158,8 +1339,8 @@ func WithSessionHeader(key, value string) SessionOption {
 	}
 }
 
-// TxOption configures a transaction started with [Client.BeginTx], [Client.Tx],
-// or [Session.BeginTx].
+// TxOption configures a transaction started via [Client.BeginTransaction],
+// [Client.Transaction], [Session.BeginTransaction], or [Session.Transaction].
 type TxOption func(*txConfig)
 
 type txConfig struct {
@@ -1243,12 +1424,13 @@ func WithTxHeader(key, value string) TxOption {
 	}
 }
 
-// WithTxRetries automatically retries the entire [Client.Tx] or [Session.Tx]
-// callback from BEGIN when CoordinatorDB returns [ErrCodeTransactionConflict]
-// (MVCC snapshot write conflict), using exponential backoff with full jitter.
+// WithTxRetries automatically retries the entire [Client.Transaction] or
+// [Session.Transaction] callback from BEGIN when CoordinatorDB returns
+// [ErrCodeTransactionConflict] (MVCC snapshot write conflict), using
+// exponential backoff with full jitter.
 //
-// Callbacks passed to Tx with retries enabled must be idempotent with respect
-// to external side effects.
+// Callbacks passed to Transaction with retries enabled must be idempotent with
+// respect to external side effects.
 func WithTxRetries(maxRetries int) TxOption {
 	return func(c *txConfig) {
 		if maxRetries > 0 {

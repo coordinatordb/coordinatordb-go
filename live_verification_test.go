@@ -21,9 +21,9 @@ func TestLive_Scenario1_PingAndMultiNodeFailover(t *testing.T) {
 	srv := getLiveServer(t)
 	ctx := context.Background()
 
-	client, err := coordinatordb.Open(&coordinatordb.Options{Addr: srv.httpURL})
+	client, err := coordinatordb.NewClient(&coordinatordb.Options{Addr: srv.httpURL})
 	if err != nil {
-		t.Fatalf("Open failed: %v", err)
+		t.Fatalf("NewClient failed: %v", err)
 	}
 	defer client.Close()
 
@@ -35,18 +35,17 @@ func TestLive_Scenario1_PingAndMultiNodeFailover(t *testing.T) {
 		t.Fatalf("unexpected PingResult: %+v (want OK=true, Message=\"Ok.\", Latency>0, Endpoint=%q)", res, srv.httpURL)
 	}
 
-	// Multi-endpoint failover: dead first host + live second node.
 	deadPort, err := freeTCPPort()
 	if err != nil {
 		t.Fatalf("freeTCPPort failed: %v", err)
 	}
 	deadURL := fmt.Sprintf("http://127.0.0.1:%d", deadPort)
 
-	failoverClient, err := coordinatordb.Open(&coordinatordb.Options{
+	failoverClient, err := coordinatordb.NewClient(&coordinatordb.Options{
 		Addrs: []string{deadURL, srv.httpURL},
 	})
 	if err != nil {
-		t.Fatalf("Open failoverClient failed: %v", err)
+		t.Fatalf("NewClient failoverClient failed: %v", err)
 	}
 	defer failoverClient.Close()
 
@@ -58,30 +57,28 @@ func TestLive_Scenario1_PingAndMultiNodeFailover(t *testing.T) {
 		t.Fatalf("unexpected failover PingResult: %+v (want Endpoint=%q, Latency>0)", fPing, srv.httpURL)
 	}
 
-	// Subsequent Query and Exec succeed on the surviving endpoint.
 	tbl := uniqueTable("go_failover")
-	defer func() { _ = failoverClient.Exec(ctx, "DROP TABLE IF EXISTS "+tbl) }()
+	defer func() { _, _ = failoverClient.Exec(ctx, "DROP TABLE IF EXISTS "+tbl) }()
 
-	if err := failoverClient.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id UInt64, v String) ORDER BY id", tbl)); err != nil {
+	if _, err := failoverClient.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id UInt64, v String) ORDER BY id", tbl)); err != nil {
 		t.Fatalf("failover Exec CREATE TABLE failed: %v", err)
 	}
-	if err := failoverClient.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (?, ?)", tbl), coordinatordb.WithArgs(1, "survived")); err != nil {
+	if _, err := failoverClient.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (?, ?)", tbl), coordinatordb.WithArgs(1, "survived")); err != nil {
 		t.Fatalf("failover Exec INSERT failed: %v", err)
 	}
-	got, err := coordinatordb.QueryOne[string](ctx, failoverClient, fmt.Sprintf("SELECT v FROM %s WHERE id = 1", tbl), coordinatordb.WithReadOnly())
+	got, err := queryOneHelper[string](ctx, failoverClient, fmt.Sprintf("SELECT v FROM %s WHERE id = 1", tbl), coordinatordb.WithReadOnly())
 	if err != nil || got != "survived" {
 		t.Fatalf("failover Query failed: got=%q err=%v", got, err)
 	}
 
-	// Direct Exec failover without prior Ping (write dial failure fails over before sending bytes).
-	directWriteClient, err := coordinatordb.Open(&coordinatordb.Options{
+	directWriteClient, err := coordinatordb.NewClient(&coordinatordb.Options{
 		Addrs: []string{deadURL, srv.httpURL},
 	})
 	if err != nil {
-		t.Fatalf("Open directWriteClient failed: %v", err)
+		t.Fatalf("NewClient directWriteClient failed: %v", err)
 	}
 	defer directWriteClient.Close()
-	if err := directWriteClient.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (?, ?)", tbl), coordinatordb.WithArgs(2, "direct")); err != nil {
+	if _, err := directWriteClient.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (?, ?)", tbl), coordinatordb.WithArgs(2, "direct")); err != nil {
 		t.Fatalf("direct Exec failover failed: %v", err)
 	}
 }
@@ -112,13 +109,12 @@ func TestLive_Scenario2_AuthAndReadOnlyEnforcement(t *testing.T) {
 	}
 	defer stopLiveServer(authSrv)
 
-	// 1. Valid Basic Auth succeeds on Ping, Query, Exec.
-	good, err := coordinatordb.Open(&coordinatordb.Options{
+	good, err := coordinatordb.NewClient(&coordinatordb.Options{
 		Addr: authSrv.httpURL,
 		Auth: coordinatordb.Auth{Username: "tester", Password: password},
 	})
 	if err != nil {
-		t.Fatalf("Open good failed: %v", err)
+		t.Fatalf("NewClient good failed: %v", err)
 	}
 	defer good.Close()
 
@@ -131,24 +127,24 @@ func TestLive_Scenario2_AuthAndReadOnlyEnforcement(t *testing.T) {
 	}
 
 	tbl := uniqueTable("go_auth_ro")
-	if err := good.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id UInt64, name String) ORDER BY id", tbl)); err != nil {
+	if _, err := good.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id UInt64, name String) ORDER BY id", tbl)); err != nil {
 		t.Fatalf("valid auth Exec CREATE TABLE failed: %v", err)
 	}
-	if err := good.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'seed')", tbl)); err != nil {
+	if _, err := good.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'seed')", tbl)); err != nil {
 		t.Fatalf("valid auth Exec INSERT failed: %v", err)
 	}
-	gotName, err := coordinatordb.QueryOne[string](ctx, good, fmt.Sprintf("SELECT name FROM %s WHERE id = 1", tbl), coordinatordb.WithReadOnly())
+	gotName, err := queryOneHelper[string](ctx, good, fmt.Sprintf("SELECT name FROM %s WHERE id = 1", tbl), coordinatordb.WithReadOnly())
 	if err != nil || gotName != "seed" {
 		t.Fatalf("valid auth Query failed: name=%q err=%v", gotName, err)
 	}
 
-	// 2. Wrong password -> *coordinatordb.Error with ErrCodeAuthenticationFailed (5008).
-	bad, err := coordinatordb.Open(&coordinatordb.Options{
+	// Wrong password -> *AuthenticationError + *Error{Code: 5008, HTTPStatus: 401}
+	bad, err := coordinatordb.NewClient(&coordinatordb.Options{
 		Addr: authSrv.httpURL,
 		Auth: coordinatordb.Auth{Username: "tester", Password: "wrong-password"},
 	})
 	if err != nil {
-		t.Fatalf("Open bad failed: %v", err)
+		t.Fatalf("NewClient bad failed: %v", err)
 	}
 	defer bad.Close()
 
@@ -157,20 +153,21 @@ func TestLive_Scenario2_AuthAndReadOnlyEnforcement(t *testing.T) {
 		fn   func() error
 	}{
 		{"Ping", func() error { _, e := bad.Ping(ctx); return e }},
-		{"Query", func() error { _, e := coordinatordb.QueryOne[int64](ctx, bad, "SELECT 1"); return e }},
-		{"Exec", func() error { return bad.Exec(ctx, "SELECT 1") }},
+		{"Query", func() error { _, e := queryOneHelper[int64](ctx, bad, "SELECT 1"); return e }},
+		{"Exec", func() error { _, e := bad.Exec(ctx, "SELECT 1"); return e }},
 	} {
 		err := tc.fn()
+		var authErr *coordinatordb.AuthenticationError
 		var cdbErr *coordinatordb.Error
-		if !errors.As(err, &cdbErr) || cdbErr.Code != coordinatordb.ErrCodeAuthenticationFailed || cdbErr.HTTPStatus != 401 {
-			t.Fatalf("bad auth %s: expected *Error{Code:5008, HTTPStatus:401}, got %v", tc.name, err)
+		if !errors.As(err, &authErr) || !errors.As(err, &cdbErr) || cdbErr.Code != coordinatordb.ErrCodeAuthenticationFailed || cdbErr.HTTPStatus != 401 {
+			t.Fatalf("bad auth %s: expected *AuthenticationError{Code:5008, HTTPStatus:401}, got %T:%v", tc.name, err, err)
 		}
 	}
 
-	// 3. Missing credentials -> *coordinatordb.Error with ErrCodeAuthenticationRequired (5007).
-	anon, err := coordinatordb.Open(&coordinatordb.Options{Addr: authSrv.httpURL})
+	// Missing credentials -> *AuthenticationError + *Error{Code: 5007, HTTPStatus: 401}
+	anon, err := coordinatordb.NewClient(&coordinatordb.Options{Addr: authSrv.httpURL})
 	if err != nil {
-		t.Fatalf("Open anon failed: %v", err)
+		t.Fatalf("NewClient anon failed: %v", err)
 	}
 	defer anon.Close()
 
@@ -178,28 +175,22 @@ func TestLive_Scenario2_AuthAndReadOnlyEnforcement(t *testing.T) {
 		name string
 		fn   func() error
 	}{
-		{"Query", func() error { _, e := coordinatordb.QueryOne[int64](ctx, anon, "SELECT 1"); return e }},
-		{"Exec", func() error { return anon.Exec(ctx, "SELECT 1") }},
+		{"Query", func() error { _, e := queryOneHelper[int64](ctx, anon, "SELECT 1"); return e }},
+		{"Exec", func() error { _, e := anon.Exec(ctx, "SELECT 1"); return e }},
 	} {
 		err := tc.fn()
+		var authErr *coordinatordb.AuthenticationError
 		var cdbErr *coordinatordb.Error
-		if !errors.As(err, &cdbErr) || cdbErr.Code != coordinatordb.ErrCodeAuthenticationRequired || cdbErr.HTTPStatus != 401 {
-			t.Fatalf("missing auth %s: expected *Error{Code:5007, HTTPStatus:401}, got %v", tc.name, err)
+		if !errors.As(err, &authErr) || !errors.As(err, &cdbErr) || cdbErr.Code != coordinatordb.ErrCodeAuthenticationRequired || cdbErr.HTTPStatus != 401 {
+			t.Fatalf("missing auth %s: expected *AuthenticationError{Code:5007, HTTPStatus:401}, got %T:%v", tc.name, err, err)
 		}
 	}
 
-	// 4. ReadOnly: true allows SELECT (GET) and rejects ALL mutating operations without modifying data.
-	roClient, err := coordinatordb.Open(&coordinatordb.Options{
-		Addr:     authSrv.httpURL,
-		Auth:     coordinatordb.Auth{Username: "tester", Password: password},
-		ReadOnly: true,
-	})
-	if err != nil {
-		t.Fatalf("Open roClient failed: %v", err)
-	}
+	// ReadOnly scoped clone allows SELECT (GET) and rejects ALL mutating operations with *PermissionError(1017)
+	roClient := good.WithReadOnly()
 	defer roClient.Close()
 
-	if cnt, err := coordinatordb.QueryOne[uint64](ctx, roClient, fmt.Sprintf("SELECT count() FROM %s", tbl)); err != nil || cnt != 1 {
+	if cnt, err := queryOneHelper[uint64](ctx, roClient, fmt.Sprintf("SELECT count() FROM %s", tbl)); err != nil || cnt != 1 {
 		t.Fatalf("ReadOnly SELECT failed: cnt=%d err=%v", cnt, err)
 	}
 
@@ -207,46 +198,53 @@ func TestLive_Scenario2_AuthAndReadOnlyEnforcement(t *testing.T) {
 		name string
 		fn   func() error
 	}{
-		{"CREATE TABLE", func() error { return roClient.Exec(ctx, "CREATE TABLE ro_blocked (id UInt64) ORDER BY id") }},
-		{"INSERT", func() error { return roClient.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (2, 'bad')", tbl)) }},
-		{"DROP TABLE", func() error { return roClient.Exec(ctx, "DROP TABLE "+tbl) }},
-		{"PrepareBatch", func() error {
-			_, e := roClient.PrepareBatch(ctx, fmt.Sprintf("INSERT INTO %s (id, name)", tbl))
+		{"CREATE TABLE", func() error {
+			_, e := roClient.Exec(ctx, "CREATE TABLE ro_blocked (id UInt64) ORDER BY id")
 			return e
 		}},
-		{"InsertReader", func() error {
-			return roClient.InsertReader(ctx, "INSERT INTO "+tbl, coordinatordb.FormatJSONLines, strings.NewReader("{\"id\":3,\"name\":\"bad\"}\n"))
+		{"INSERT", func() error {
+			_, e := roClient.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (2, 'bad')", tbl))
+			return e
+		}},
+		{"DROP TABLE", func() error { _, e := roClient.Exec(ctx, "DROP TABLE "+coordinatordb.QuoteIdentifier(tbl)); return e }},
+		{"Batch", func() error {
+			_, e := roClient.Batch(ctx, tbl, coordinatordb.WithBatchColumns("id", "name"))
+			return e
+		}},
+		{"Insert", func() error {
+			_, e := roClient.Insert(ctx, tbl, strings.NewReader("{\"id\":3,\"name\":\"bad\"}\n"), coordinatordb.WithInsertFormat(coordinatordb.FormatJSONLines))
+			return e
 		}},
 		{"INSERT RETURNING via Exec", func() error {
-			return roClient.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (4, 'bad') RETURNING id", tbl))
+			_, e := roClient.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (4, 'bad') RETURNING id", tbl))
+			return e
 		}},
 		{"INSERT RETURNING via Query", func() error {
-			rows, e := roClient.Query(ctx, fmt.Sprintf("INSERT INTO %s VALUES (5, 'bad') RETURNING id", tbl))
-			if rows != nil {
-				_ = rows.Close()
+			res, e := roClient.Query(ctx, fmt.Sprintf("INSERT INTO %s VALUES (5, 'bad') RETURNING id", tbl))
+			if res != nil {
+				_ = res.Close()
 			}
 			return e
 		}},
 	}
 	for _, tc := range roChecks {
 		err := tc.fn()
-		if !errors.Is(err, coordinatordb.ErrCodeReadOnly) {
-			t.Fatalf("ReadOnly %s: expected ErrCodeReadOnly (1017), got %v", tc.name, err)
+		if !errors.Is(err, coordinatordb.ErrCodeReadOnly) || !coordinatordb.IsPermissionError(err) {
+			t.Fatalf("ReadOnly %s: expected *PermissionError(ErrCodeReadOnly 1017), got %T:%v", tc.name, err, err)
 		}
 	}
 
-	// Verify table was NEVER mutated!
-	if cnt, err := coordinatordb.QueryOne[uint64](ctx, good, fmt.Sprintf("SELECT count() FROM %s", tbl)); err != nil || cnt != 1 {
+	if cnt, err := queryOneHelper[uint64](ctx, good, fmt.Sprintf("SELECT count() FROM %s", tbl)); err != nil || cnt != 1 {
 		t.Fatalf("ReadOnly checks mutated table! expected count=1, got %d (err=%v)", cnt, err)
 	}
 
-	// Verify WithTxReadWrite() overrides ReadOnly: true on the client.
-	if err := roClient.Tx(ctx, func(tx *coordinatordb.Tx) error {
-		return tx.Exec(fmt.Sprintf("INSERT INTO %s VALUES (?, ?)", tbl), 10, "via_rw_tx")
+	if err := roClient.Transaction(ctx, func(tx *coordinatordb.Tx) error {
+		_, err := tx.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (?, ?)", tbl), coordinatordb.WithArgs(10, "via_rw_tx"))
+		return err
 	}, coordinatordb.WithTxReadWrite()); err != nil {
 		t.Fatalf("WithTxReadWrite on ReadOnly client failed: %v", err)
 	}
-	if cnt, err := coordinatordb.QueryOne[uint64](ctx, good, fmt.Sprintf("SELECT count() FROM %s", tbl)); err != nil || cnt != 2 {
+	if cnt, err := queryOneHelper[uint64](ctx, good, fmt.Sprintf("SELECT count() FROM %s", tbl)); err != nil || cnt != 2 {
 		t.Fatalf("expected count=2 after WithTxReadWrite, got %d (err=%v)", cnt, err)
 	}
 }
@@ -255,16 +253,16 @@ func TestLive_Scenario3_FullDataTypesAndDate32RoundTrip(t *testing.T) {
 	srv := getLiveServer(t)
 	ctx := context.Background()
 
-	client, err := coordinatordb.Open(&coordinatordb.Options{Addr: srv.httpURL})
+	client, err := coordinatordb.NewClient(&coordinatordb.Options{Addr: srv.httpURL})
 	if err != nil {
-		t.Fatalf("Open failed: %v", err)
+		t.Fatalf("NewClient failed: %v", err)
 	}
 	defer client.Close()
 
 	tbl := uniqueTable("go_full_types")
-	defer func() { _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+tbl) }()
+	defer func() { _, _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+tbl) }()
 
-	err = client.Exec(ctx, fmt.Sprintf(`
+	_, err = client.Exec(ctx, fmt.Sprintf(`
 		CREATE TABLE %s (
 			id UInt64,
 			i8 Int8, i16 Int16, i32 Int32, i64 Int64,
@@ -348,8 +346,7 @@ func TestLive_Scenario3_FullDataTypesAndDate32RoundTrip(t *testing.T) {
 	trickyStr := "a\tb\nc\rd\\e'f\\N 🚀 日本語"
 	trickyArr := []string{"a,b", "it's", "back\\slash", "tab\there", "new\nline", ""}
 
-	// Row 1: pre-1970 Date32 (1950-05-15), pre-1970 DateTime64, literal "\N" in Nullable(String), NaN float64, padded FixedString(8)
-	err = client.Exec(ctx, fmt.Sprintf(`
+	_, err = client.Exec(ctx, fmt.Sprintf(`
 		INSERT INTO %s VALUES (
 			?, ?, ?, ?, ?,
 			?, ?, ?, ?,
@@ -384,8 +381,7 @@ func TestLive_Scenario3_FullDataTypesAndDate32RoundTrip(t *testing.T) {
 		t.Fatalf("INSERT row 1 failed: %v", err)
 	}
 
-	// Row 2: post-2149 Date32 (2200-01-01), post-2106 DateTime64 (nanos==0!), empty "" in String & Nullable(String), +Inf Float64, full 8-byte FixedString(8)
-	err = client.Exec(ctx, fmt.Sprintf(`
+	_, err = client.Exec(ctx, fmt.Sprintf(`
 		INSERT INTO %s VALUES (
 			?, ?, ?, ?, ?,
 			?, ?, ?, ?,
@@ -421,8 +417,7 @@ func TestLive_Scenario3_FullDataTypesAndDate32RoundTrip(t *testing.T) {
 		t.Fatalf("INSERT row 2 failed: %v", err)
 	}
 
-	// Row 3: SQL NULL in Nullable(String), -Inf Float64 and -Inf Float32
-	err = client.Exec(ctx, fmt.Sprintf(`
+	_, err = client.Exec(ctx, fmt.Sprintf(`
 		INSERT INTO %s VALUES (
 			?, ?, ?, ?, ?,
 			?, ?, ?, ?,
@@ -458,9 +453,9 @@ func TestLive_Scenario3_FullDataTypesAndDate32RoundTrip(t *testing.T) {
 		t.Fatalf("INSERT row 3 failed: %v", err)
 	}
 
-	rows, err := coordinatordb.QueryAll[CompleteRow](ctx, client, fmt.Sprintf("SELECT * FROM %s ORDER BY id", tbl), coordinatordb.WithReadOnly())
+	rows, err := queryAllHelper[CompleteRow](ctx, client, fmt.Sprintf("SELECT * FROM %s ORDER BY id", tbl), coordinatordb.WithReadOnly())
 	if err != nil {
-		t.Fatalf("QueryAll CompleteRow failed: %v", err)
+		t.Fatalf("All[CompleteRow] failed: %v", err)
 	}
 	if len(rows) != 3 {
 		t.Fatalf("expected 3 rows, got %d", len(rows))
@@ -468,96 +463,54 @@ func TestLive_Scenario3_FullDataTypesAndDate32RoundTrip(t *testing.T) {
 
 	r1 := rows[0]
 	if r1.I8 != -128 || r1.I16 != -32768 || r1.I32 != -2147483648 || r1.I64 != math.MinInt64 ||
-		r1.U8 != 255 || r1.U16 != 65535 || r1.U32 != 4294967295 || r1.U64 != math.MaxUint64 {
-		t.Fatalf("row1 int bounds mismatch: %+v", r1)
-	}
-	if r1.I128.String() != i128Min.String() || r1.U128.String() != u128Max.String() ||
-		r1.I256.String() != i256Neg.String() || r1.U256.String() != u256Max.String() {
-		t.Fatalf("row1 BigInt mismatch: i128=%s u128=%s i256=%s u256=%s", r1.I128, r1.U128, r1.I256, r1.U256)
-	}
-	if r1.F32 != 3.5 || !math.IsNaN(r1.F64) {
-		t.Fatalf("row1 floats mismatch: f32=%v f64=%v", r1.F32, r1.F64)
-	}
-	if r1.Dec12.String() != "12345.67" || r1.Dec38.String() != "12345678901234567890123456.1234567891" {
-		t.Fatalf("row1 decimals mismatch: dec12=%s dec38=%s", r1.Dec12, r1.Dec38)
-	}
-	if !r1.B || r1.S != trickyStr || !r1.NS.Valid || r1.NS.V != `\N` {
-		t.Fatalf("row1 bool/string/nullable mismatch: b=%v s=%q ns=%+v", r1.B, r1.S, r1.NS)
-	}
-	if !bytes.Equal(r1.FS, []byte{'A', 'B', 'C', 'D', 0, 0, 0, 0}) {
-		t.Fatalf("row1 FixedString(8) mismatch: got %x", r1.FS)
-	}
-	if r1.D.String() != "2026-12-20" || r1.D32.String() != "1950-05-15" {
-		t.Fatalf("row1 Date/Date32 mismatch: d=%s d32=%s", r1.D, r1.D32)
-	}
-	if r1.TM != "12:34:56" || r1.TM64 != "-01:02:03.123456" {
-		t.Fatalf("row1 Time/Time64 mismatch: tm=%q tm64=%q", r1.TM, r1.TM64)
-	}
-	if !r1.DT64.Equal(time.Date(1950, time.May, 15, 10, 20, 30, 123456000, time.UTC)) {
-		t.Fatalf("row1 pre-1970 DateTime64 mismatch: %v", r1.DT64)
-	}
-	if r1.U != uid || r1.IP4 != ip4 || r1.IP6 != ip6 || r1.EN != "active" {
-		t.Fatalf("row1 uuid/ip/enum mismatch: u=%s ip4=%v ip6=%v en=%q", r1.U, r1.IP4, r1.IP6, r1.EN)
-	}
-	if len(r1.Arr) != len(trickyArr) {
-		t.Fatalf("row1 Array(String) len mismatch: got %#v want %#v", r1.Arr, trickyArr)
+		r1.U8 != 255 || r1.U16 != 65535 || r1.U32 != 4294967295 || r1.U64 != math.MaxUint64 ||
+		r1.I128.String() != i128Min.String() || r1.U128.String() != u128Max.String() ||
+		r1.I256.String() != i256Neg.String() || r1.U256.String() != u256Max.String() ||
+		r1.F32 != 3.5 || !math.IsNaN(r1.F64) ||
+		r1.Dec12.String() != "12345.67" || r1.Dec38.String() != "12345678901234567890123456.1234567891" ||
+		!r1.B || r1.S != trickyStr || !r1.NS.Valid || r1.NS.V != `\N` ||
+		!bytes.Equal(r1.FS, []byte{'A', 'B', 'C', 'D', 0, 0, 0, 0}) ||
+		r1.D.String() != "2026-12-20" || r1.D32.String() != "1950-05-15" ||
+		r1.TM != "12:34:56" || r1.TM64 != "-01:02:03.123456" ||
+		!r1.DT64.Equal(time.Date(1950, time.May, 15, 10, 20, 30, 123456000, time.UTC)) ||
+		r1.U != uid || r1.IP4 != ip4 || r1.IP6 != ip6 || r1.EN != "active" ||
+		r1.MP["k,1"] != 10 || r1.MP["it's"] != -20 ||
+		r1.Tup.Label != "hello, 'world'\\!" || r1.Tup.Score != 42 ||
+		r1.JS["env"] != "prod" || r1.JS["n"] != float64(7) {
+		t.Fatalf("row1 mismatch: %+v", r1)
 	}
 	for i := range trickyArr {
 		if r1.Arr[i] != trickyArr[i] {
 			t.Fatalf("row1 Array(String)[%d] = %q, want %q", i, r1.Arr[i], trickyArr[i])
 		}
 	}
-	if r1.MP["k,1"] != 10 || r1.MP["it's"] != -20 {
-		t.Fatalf("row1 Map mismatch: %#v", r1.MP)
-	}
-	if r1.Tup.Label != "hello, 'world'\\!" || r1.Tup.Score != 42 {
-		t.Fatalf("row1 Tuple mismatch: %+v", r1.Tup)
-	}
-	if r1.JS["env"] != "prod" || r1.JS["n"] != float64(7) {
-		t.Fatalf("row1 JSON mismatch: %#v", r1.JS)
-	}
 
 	r2 := rows[1]
-	if !math.IsInf(float64(r2.F32), 1) || !math.IsInf(r2.F64, 1) {
-		t.Fatalf("row2 +Inf mismatch: f32=%v f64=%v", r2.F32, r2.F64)
-	}
-	if r2.S != "" || !r2.NS.Valid || r2.NS.V != "" {
-		t.Fatalf("row2 empty Nullable(String) mismatch: s=%q ns=%+v", r2.S, r2.NS)
-	}
-	if string(r2.FS) != "12345678" || r2.D32.String() != "2200-01-01" {
-		t.Fatalf("row2 FixedString/Date32 mismatch: fs=%q d32=%s", string(r2.FS), r2.D32)
-	}
-	if !r2.DT64.Equal(time.Date(2200, time.January, 1, 0, 0, 0, 0, time.UTC)) {
-		t.Fatalf("row2 post-2106 DateTime64 mismatch: %v", r2.DT64)
-	}
-	if len(r2.Arr) != 0 || len(r2.MP) != 0 || r2.EN != "paused" || r2.TM != "100:00:00" || r2.TM64 != "23:59:59.999999" {
-		t.Fatalf("row2 empty composites/enum/time mismatch: %+v", r2)
+	if !math.IsInf(float64(r2.F32), 1) || !math.IsInf(r2.F64, 1) ||
+		r2.S != "" || !r2.NS.Valid || r2.NS.V != "" ||
+		string(r2.FS) != "12345678" || r2.D32.String() != "2200-01-01" ||
+		!r2.DT64.Equal(time.Date(2200, time.January, 1, 0, 0, 0, 0, time.UTC)) ||
+		len(r2.Arr) != 0 || len(r2.MP) != 0 || r2.EN != "paused" || r2.TM != "100:00:00" || r2.TM64 != "23:59:59.999999" {
+		t.Fatalf("row2 mismatch: %+v", r2)
 	}
 
 	r3 := rows[2]
-	if !math.IsInf(float64(r3.F32), -1) || !math.IsInf(r3.F64, -1) {
-		t.Fatalf("row3 -Inf mismatch: f32=%v f64=%v", r3.F32, r3.F64)
-	}
-	if r3.S != `\N` || r3.NS.Valid {
-		t.Fatalf("row3 literal \\N vs NULL mismatch: s=%q ns=%+v", r3.S, r3.NS)
-	}
-	if r3.D.String() != "2149-06-06" || r3.D32.String() != "1969-12-31" {
-		t.Fatalf("row3 boundary dates mismatch: d=%s d32=%s", r3.D, r3.D32)
-	}
-	if !r3.DT64.Equal(time.Date(1950, time.May, 15, 10, 20, 30, 0, time.UTC)) {
-		t.Fatalf("row3 pre-1970 DateTime64(nanos==0) mismatch: %v", r3.DT64)
+	if !math.IsInf(float64(r3.F32), -1) || !math.IsInf(r3.F64, -1) ||
+		r3.S != `\N` || r3.NS.Valid ||
+		r3.D.String() != "2149-06-06" || r3.D32.String() != "1969-12-31" ||
+		!r3.DT64.Equal(time.Date(1950, time.May, 15, 10, 20, 30, 0, time.UTC)) {
+		t.Fatalf("row3 mismatch: %+v", r3)
 	}
 
-	// Explicitly verify Date32 pre-1970 & post-2149 with WithArgs (?) AND WithParam ({d:Date32}).
 	for _, want := range []coordinatordb.Date{
 		coordinatordb.NewDate(1950, time.May, 15),
 		coordinatordb.NewDate(2200, time.January, 1),
 	} {
-		gotArg, err := coordinatordb.QueryOne[coordinatordb.Date](ctx, client, "SELECT ?", coordinatordb.WithArgs(want), coordinatordb.WithReadOnly())
+		gotArg, err := queryOneHelper[coordinatordb.Date](ctx, client, "SELECT ?", coordinatordb.WithArgs(want), coordinatordb.WithReadOnly())
 		if err != nil || gotArg != want {
 			t.Fatalf("WithArgs Date32(%s) = %s (err=%v)", want, gotArg, err)
 		}
-		gotParam, err := coordinatordb.QueryOne[coordinatordb.Date](ctx, client, "SELECT {d:Date32}", coordinatordb.WithParam("d", want), coordinatordb.WithReadOnly())
+		gotParam, err := queryOneHelper[coordinatordb.Date](ctx, client, "SELECT {d:Date32}", coordinatordb.WithParam("d", want), coordinatordb.WithReadOnly())
 		if err != nil || gotParam != want {
 			t.Fatalf("WithParam {d:Date32}(%s) = %s (err=%v)", want, gotParam, err)
 		}
@@ -568,14 +521,13 @@ func TestLive_Scenario4_ParamsBatchFormatsAndEarlyClose(t *testing.T) {
 	srv := getLiveServer(t)
 	ctx := context.Background()
 
-	client, err := coordinatordb.Open(&coordinatordb.Options{Addr: srv.httpURL})
+	client, err := coordinatordb.NewClient(&coordinatordb.Options{Addr: srv.httpURL})
 	if err != nil {
-		t.Fatalf("Open failed: %v", err)
+		t.Fatalf("NewClient failed: %v", err)
 	}
 	defer client.Close()
 
-	// 1. Typed named params, untyped :name with literal \N, positional ? ignoring quotes/comments/dollar-quotes.
-	nullTyped, err := coordinatordb.QueryOne[coordinatordb.Null[string]](ctx, client,
+	nullTyped, err := queryOneHelper[coordinatordb.Null[string]](ctx, client,
 		"SELECT {s:Nullable(String)}",
 		coordinatordb.WithParam("s", nil),
 		coordinatordb.WithReadOnly(),
@@ -584,7 +536,7 @@ func TestLive_Scenario4_ParamsBatchFormatsAndEarlyClose(t *testing.T) {
 		t.Fatalf("typed Nullable(String) nil param expected NULL, got %+v err=%v", nullTyped, err)
 	}
 
-	untypedSlashN, err := coordinatordb.QueryOne[string](ctx, client,
+	untypedSlashN, err := queryOneHelper[string](ctx, client,
 		"SELECT :raw",
 		coordinatordb.WithParam("raw", `\N`),
 		coordinatordb.WithReadOnly(),
@@ -602,16 +554,15 @@ func TestLive_Scenario4_ParamsBatchFormatsAndEarlyClose(t *testing.T) {
 		A  string `cdb:"a"`
 		B  int64  `cdb:"b"`
 	}
-	pr, err := coordinatordb.QueryOne[PosRes](ctx, client, posSQL, coordinatordb.WithArgs("bound-a", int64(99)), coordinatordb.WithReadOnly())
+	pr, err := queryOneHelper[PosRes](ctx, client, posSQL, coordinatordb.WithArgs("bound-a", int64(99)), coordinatordb.WithReadOnly())
 	if err != nil || pr.Q1 != "?" || pr.Q2 != "dollar ? quote" || pr.Q3 != "tagged ? quote" || pr.A != "bound-a" || pr.B != 99 {
 		t.Fatalf("positional '?' edge case mismatch: %+v err=%v", pr, err)
 	}
 
-	// 2. PrepareBatch >= 5,000 rows in BOTH FormatSQLValues AND FormatTSV with Array/Map/special chars/NULLs.
 	batchTbl := uniqueTable("go_batch5k")
-	defer func() { _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+batchTbl) }()
+	defer func() { _, _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+batchTbl) }()
 
-	if err := client.Exec(ctx, fmt.Sprintf(`
+	if _, err := client.Exec(ctx, fmt.Sprintf(`
 		CREATE TABLE %s (
 			id UInt64,
 			label Nullable(String),
@@ -624,10 +575,9 @@ func TestLive_Scenario4_ParamsBatchFormatsAndEarlyClose(t *testing.T) {
 
 	const rowsPerFormat = 5_000
 
-	// 2a. FormatSQLValues (default): 5,000 rows
-	valBatch, err := client.PrepareBatch(ctx, fmt.Sprintf("INSERT INTO %s (id, label, tags, attrs)", batchTbl))
+	valBatch, err := client.Batch(ctx, batchTbl, coordinatordb.WithBatchColumns("id", "label", "tags", "attrs"))
 	if err != nil {
-		t.Fatalf("PrepareBatch Values failed: %v", err)
+		t.Fatalf("Batch Values failed: %v", err)
 	}
 	defer valBatch.Abort()
 	for i := uint64(1); i <= rowsPerFormat; i++ {
@@ -639,43 +589,43 @@ func TestLive_Scenario4_ParamsBatchFormatsAndEarlyClose(t *testing.T) {
 			t.Fatalf("valBatch.Append %d failed: %v", i, err)
 		}
 	}
-	if err := valBatch.Send(); err != nil {
+	if _, err := valBatch.Send(); err != nil {
 		t.Fatalf("valBatch.Send failed: %v", err)
 	}
 	if valBatch.RowsSent() != rowsPerFormat {
 		t.Fatalf("expected %d Values rows sent, got %d", rowsPerFormat, valBatch.RowsSent())
 	}
 
-	// 2b. FormatTSV: 5,000 rows including Array/Map/special chars/NULLs (including typed nil []byte(nil)!)
-	tsvBatch, err := client.PrepareBatch(ctx,
-		fmt.Sprintf("INSERT INTO %s (id, label, tags, attrs)", batchTbl),
+	tsvBatch, err := client.Batch(ctx,
+		batchTbl,
+		coordinatordb.WithBatchColumns("id", "label", "tags", "attrs"),
 		coordinatordb.WithBatchFormat(coordinatordb.FormatTSV),
 	)
 	if err != nil {
-		t.Fatalf("PrepareBatch TSV failed: %v", err)
+		t.Fatalf("Batch TSV failed: %v", err)
 	}
 	defer tsvBatch.Abort()
 	for i := uint64(rowsPerFormat + 1); i <= 2*rowsPerFormat; i++ {
 		var lbl any = fmt.Sprintf("tsv\trow'%d\\n", i)
 		if i%10 == 0 {
-			lbl = []byte(nil) // regression check: typed nil []byte must become SQL NULL, NOT literal "\N"!
+			lbl = []byte(nil)
 		}
 		if err := tsvBatch.Append(i, lbl, []string{"x,y", "it's", "back\\slash"}, map[string]int64{"m": int64(i)}); err != nil {
 			t.Fatalf("tsvBatch.Append %d failed: %v", i, err)
 		}
 	}
-	if err := tsvBatch.Send(); err != nil {
+	if _, err := tsvBatch.Send(); err != nil {
 		t.Fatalf("tsvBatch.Send failed: %v", err)
 	}
 	if tsvBatch.RowsSent() != rowsPerFormat {
 		t.Fatalf("expected %d TSV rows sent, got %d", rowsPerFormat, tsvBatch.RowsSent())
 	}
 
-	totalCnt, err := coordinatordb.QueryOne[uint64](ctx, client, fmt.Sprintf("SELECT count() FROM %s", batchTbl), coordinatordb.WithReadOnly())
+	totalCnt, err := queryOneHelper[uint64](ctx, client, fmt.Sprintf("SELECT count() FROM %s", batchTbl), coordinatordb.WithReadOnly())
 	if err != nil || totalCnt != 2*rowsPerFormat {
 		t.Fatalf("expected %d total batch rows, got %d (err=%v)", 2*rowsPerFormat, totalCnt, err)
 	}
-	nullCnt, err := coordinatordb.QueryOne[uint64](ctx, client, fmt.Sprintf("SELECT count() FROM %s WHERE label IS NULL", batchTbl), coordinatordb.WithReadOnly())
+	nullCnt, err := queryOneHelper[uint64](ctx, client, fmt.Sprintf("SELECT count() FROM %s WHERE label IS NULL", batchTbl), coordinatordb.WithReadOnly())
 	if err != nil || nullCnt != 1000 {
 		t.Fatalf("expected 1000 NULL label rows across Values+TSV batches, got %d (err=%v)", nullCnt, err)
 	}
@@ -686,7 +636,7 @@ func TestLive_Scenario4_ParamsBatchFormatsAndEarlyClose(t *testing.T) {
 		Tags  []string                   `cdb:"tags"`
 		Attrs map[string]int64           `cdb:"attrs"`
 	}
-	sampleTSV, err := coordinatordb.QueryOne[BatchRow](ctx, client,
+	sampleTSV, err := queryOneHelper[BatchRow](ctx, client,
 		fmt.Sprintf("SELECT * FROM %s WHERE id = %d", batchTbl, rowsPerFormat+1),
 		coordinatordb.WithReadOnly(),
 	)
@@ -696,13 +646,13 @@ func TestLive_Scenario4_ParamsBatchFormatsAndEarlyClose(t *testing.T) {
 		t.Fatalf("TSV sample row mismatch: %+v err=%v", sampleTSV, err)
 	}
 
-	// 3. Export & InsertReader round-trip across all 6 required formats.
+	// Export & Insert round-trip across all 6 formats.
 	srcTbl := uniqueTable("go_fmt_src")
-	defer func() { _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+srcTbl) }()
-	if err := client.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id UInt64, name String, score Float64) ORDER BY id", srcTbl)); err != nil {
+	defer func() { _, _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+srcTbl) }()
+	if _, err := client.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id UInt64, name String, score Float64) ORDER BY id", srcTbl)); err != nil {
 		t.Fatalf("CREATE TABLE srcTbl failed: %v", err)
 	}
-	if err := client.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'Alice', 98.5), (2, 'Bob', 87.25), (3, 'Carol', 91.0)", srcTbl)); err != nil {
+	if _, err := client.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 'Alice', 98.5), (2, 'Bob', 87.25), (3, 'Carol', 91.0)", srcTbl)); err != nil {
 		t.Fatalf("INSERT srcTbl failed: %v", err)
 	}
 
@@ -722,23 +672,26 @@ func TestLive_Scenario4_ParamsBatchFormatsAndEarlyClose(t *testing.T) {
 	for _, fmtName := range formats {
 		t.Run("format_roundtrip/"+string(fmtName), func(t *testing.T) {
 			dstTbl := uniqueTable("go_fmt_dst")
-			defer func() { _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+dstTbl) }()
-			if err := client.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id UInt64, name String, score Float64) ORDER BY id", dstTbl)); err != nil {
+			defer func() { _, _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+dstTbl) }()
+			if _, err := client.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id UInt64, name String, score Float64) ORDER BY id", dstTbl)); err != nil {
 				t.Fatalf("CREATE TABLE %s failed: %v", dstTbl, err)
 			}
 
-			var buf bytes.Buffer
-			n, err := client.Export(ctx, fmt.Sprintf("SELECT id, name, score FROM %s ORDER BY id", srcTbl), fmtName, &buf, coordinatordb.WithReadOnly())
-			if err != nil || n == 0 {
-				t.Fatalf("Export(%s) failed: n=%d err=%v", fmtName, n, err)
+			exp, err := client.Export(ctx, fmt.Sprintf("SELECT id, name, score FROM %s ORDER BY id", srcTbl), fmtName, coordinatordb.WithReadOnly())
+			if err != nil {
+				t.Fatalf("Export(%s) failed: %v", fmtName, err)
 			}
-			if err := client.InsertReader(ctx, "INSERT INTO "+dstTbl, fmtName, bytes.NewReader(buf.Bytes())); err != nil {
-				t.Fatalf("InsertReader(%s) failed: %v", fmtName, err)
+			raw, err := exp.Bytes()
+			if err != nil || len(raw) == 0 {
+				t.Fatalf("Export(%s).Bytes failed: len=%d err=%v", fmtName, len(raw), err)
+			}
+			if _, err := client.Insert(ctx, dstTbl, raw, coordinatordb.WithInsertFormat(fmtName)); err != nil {
+				t.Fatalf("Insert(%s) failed: %v", fmtName, err)
 			}
 
-			got, err := coordinatordb.QueryAll[Player](ctx, client, fmt.Sprintf("SELECT id, name, score FROM %s ORDER BY id", dstTbl), coordinatordb.WithReadOnly())
+			got, err := queryAllHelper[Player](ctx, client, fmt.Sprintf("SELECT id, name, score FROM %s ORDER BY id", dstTbl), coordinatordb.WithReadOnly())
 			if err != nil {
-				t.Fatalf("QueryAll(%s) failed: %v", fmtName, err)
+				t.Fatalf("All[Player](%s) failed: %v", fmtName, err)
 			}
 			if len(got) != 3 || got[0] != (Player{1, "Alice", 98.5}) || got[1] != (Player{2, "Bob", 87.25}) || got[2] != (Player{3, "Carol", 91.0}) {
 				t.Fatalf("format %s round-trip mismatch: %+v", fmtName, got)
@@ -746,28 +699,27 @@ func TestLive_Scenario4_ParamsBatchFormatsAndEarlyClose(t *testing.T) {
 		})
 	}
 
-	// 4. Streaming >= 20,000 rows with early rows.Close() followed immediately by another query on the same client.
-	earlyRows, err := client.Query(ctx, "SELECT number FROM numbers(25000)", coordinatordb.WithReadOnly())
+	// Streaming >= 20,000 rows with early Close followed immediately by another query.
+	earlyRes, err := client.Query(ctx, "SELECT number FROM numbers(25000)", coordinatordb.WithReadOnly())
 	if err != nil {
 		t.Fatalf("Query numbers(25000) failed: %v", err)
 	}
 	for i := 0; i < 10; i++ {
-		if !earlyRows.Next() {
-			_ = earlyRows.Close()
+		if !earlyRes.Next() {
+			_ = earlyRes.Close()
 			t.Fatalf("expected row %d before early close", i)
 		}
 		var n uint64
-		if err := earlyRows.Scan(&n); err != nil || n != uint64(i) {
-			_ = earlyRows.Close()
+		if err := earlyRes.Scan(&n); err != nil || n != uint64(i) {
+			_ = earlyRes.Close()
 			t.Fatalf("row %d mismatch: n=%d err=%v", i, n, err)
 		}
 	}
-	if err := earlyRows.Close(); err != nil {
-		t.Fatalf("early rows.Close failed: %v", err)
+	if err := earlyRes.Close(); err != nil {
+		t.Fatalf("early res.Close failed: %v", err)
 	}
 
-	// Immediately follow up with another query on the same client (keep-alive must stay clean).
-	afterVal, err := coordinatordb.QueryOne[int64](ctx, client, "SELECT 4242", coordinatordb.WithReadOnly())
+	afterVal, err := queryOneHelper[int64](ctx, client, "SELECT 4242", coordinatordb.WithReadOnly())
 	if err != nil || afterVal != 4242 {
 		t.Fatalf("query immediately after early close failed: val=%d err=%v", afterVal, err)
 	}
@@ -777,48 +729,45 @@ func TestLive_Scenario5_TxRetriesOnRealMVCCConflict(t *testing.T) {
 	srv := getLiveServer(t)
 	ctx := context.Background()
 
-	client, err := coordinatordb.Open(&coordinatordb.Options{Addr: srv.httpURL})
+	client, err := coordinatordb.NewClient(&coordinatordb.Options{Addr: srv.httpURL})
 	if err != nil {
-		t.Fatalf("Open failed: %v", err)
+		t.Fatalf("NewClient failed: %v", err)
 	}
 	defer client.Close()
 
 	tbl := uniqueTable("go_mvcc_conflict")
-	defer func() { _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+tbl) }()
+	defer func() { _, _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+tbl) }()
 
-	if err := client.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id UInt64, balance Int64) ORDER BY id", tbl)); err != nil {
+	if _, err := client.Exec(ctx, fmt.Sprintf("CREATE TABLE %s (id UInt64, balance Int64) ORDER BY id", tbl)); err != nil {
 		t.Fatalf("CREATE TABLE failed: %v", err)
 	}
-	if err := client.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 100)", tbl)); err != nil {
+	if _, err := client.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (1, 100)", tbl)); err != nil {
 		t.Fatalf("INSERT seed failed: %v", err)
 	}
 
-	// Trigger a real live CoordinatorDB MVCC TRANSACTION_CONFLICT (1110, HTTP 409) on attempt 1
-	// by committing a concurrent UPDATE to the same row before tx.Commit(), then verify
-	// WithTxRetries automatically retries from BEGIN and commits cleanly on attempt 2.
 	var attempts atomic.Int32
-	err = client.Tx(ctx, func(tx *coordinatordb.Tx) error {
+	err = client.Transaction(ctx, func(tx *coordinatordb.Tx) error {
 		n := attempts.Add(1)
-		bal, err := coordinatordb.QueryOne[int64](ctx, tx, fmt.Sprintf("SELECT balance FROM %s WHERE id = 1", tbl))
+		bal, err := queryOneHelper[int64](ctx, tx, fmt.Sprintf("SELECT balance FROM %s WHERE id = 1", tbl))
 		if err != nil {
 			return err
 		}
 		if n == 1 {
-			// Concurrent writer updates and commits row 1 while tx holds its older snapshot.
-			if err := client.Exec(ctx, fmt.Sprintf("UPDATE %s SET balance = 200 WHERE id = 1", tbl)); err != nil {
+			if _, err := client.Exec(ctx, fmt.Sprintf("UPDATE %s SET balance = 200 WHERE id = 1", tbl)); err != nil {
 				return fmt.Errorf("concurrent update failed: %w", err)
 			}
 		}
-		return tx.Exec(fmt.Sprintf("UPDATE %s SET balance = ? WHERE id = 1", tbl), bal+50)
+		_, err = tx.Exec(ctx, fmt.Sprintf("UPDATE %s SET balance = ? WHERE id = 1", tbl), coordinatordb.WithArgs(bal+50))
+		return err
 	}, coordinatordb.WithTxRetries(3), coordinatordb.WithTxRetryBackoff(10*time.Millisecond, 50*time.Millisecond))
 	if err != nil {
-		t.Fatalf("Tx with WithTxRetries failed on real MVCC conflict: %v", err)
+		t.Fatalf("Transaction with WithTxRetries failed on real MVCC conflict: %v", err)
 	}
 	if attempts.Load() != 2 {
 		t.Fatalf("expected exactly 2 attempts (1 conflict + 1 retry), got %d", attempts.Load())
 	}
 
-	finalBal, err := coordinatordb.QueryOne[int64](ctx, client, fmt.Sprintf("SELECT balance FROM %s WHERE id = 1", tbl), coordinatordb.WithReadOnly())
+	finalBal, err := queryOneHelper[int64](ctx, client, fmt.Sprintf("SELECT balance FROM %s WHERE id = 1", tbl), coordinatordb.WithReadOnly())
 	if err != nil || finalBal != 250 {
 		t.Fatalf("expected final balance=250 (200 + 50 after retry), got %d (err=%v)", finalBal, err)
 	}

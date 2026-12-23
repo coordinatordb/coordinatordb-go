@@ -11,7 +11,7 @@ Usage:
     # CI drift check against database/ (exits non-zero if committed JSON is stale):
     python3 spec/generate.py --check
 
-    # Sync canonical spec files into sibling SDK repos (coordinatordb-js, coordinatordb-jdbc):
+    # Sync canonical spec files into sibling SDK repos (coordinatordb-js, coordinatordb-jdbc, coordinatordb-rs, coordinatordb-php):
     python3 spec/generate.py --sync-sdks
 
     # Verify sibling SDK repos match canonical spec byte-for-byte:
@@ -26,7 +26,7 @@ import pathlib
 import re
 import sys
 
-SPEC_VERSION = "1.0.0"
+SPEC_VERSION = "2.0.0"
 
 RETRYABLE_ERROR_CODES = {
     1091,  # TOO_MANY_PARTS
@@ -321,6 +321,10 @@ def sync_or_check_sdks(spec_dir: pathlib.Path, check_only: bool) -> bool:
         ),
         (
             workspace / "coordinatordb-rs" / "spec",
+            ["CLIENT_CONTRACT.md", "error_codes.json", "formats.json", "conformance.json"],
+        ),
+        (
+            workspace / "coordinatordb-php" / "spec",
             ["CLIENT_CONTRACT.md", "error_codes.json", "formats.json", "conformance.json"],
         ),
     ]

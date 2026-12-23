@@ -1,7 +1,6 @@
 package coordinatordb_test
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log"
@@ -10,8 +9,8 @@ import (
 	"github.com/coordinatordb/coordinatordb-go"
 )
 
-func ExampleOpen() {
-	client, err := coordinatordb.Open(&coordinatordb.Options{
+func ExampleNewClient() {
+	cdb, err := coordinatordb.NewClient(&coordinatordb.Options{
 		Addr:     "127.0.0.1:24702",
 		Database: "default",
 		Auth: coordinatordb.Auth{
@@ -24,50 +23,62 @@ func ExampleOpen() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer client.Close()
+	defer cdb.Close()
 }
 
-func ExampleQueryAll() {
-	client, err := coordinatordb.Open(&coordinatordb.Options{Addr: "127.0.0.1:24702"})
+func ExampleConnect() {
+	cdb, err := coordinatordb.Connect("coordinatordb://analyst:secret@127.0.0.1:24702/analytics")
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer client.Close()
+	defer cdb.Close()
+}
 
-	type KindSummary struct {
+func ExampleAll() {
+	cdb, err := coordinatordb.Connect("coordinatordb://127.0.0.1:24702/default")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer cdb.Close()
+
+	type EventStats struct {
 		Kind  string                `cdb:"kind"`
 		Rows  uint64                `cdb:"rows"`
 		Total coordinatordb.Decimal `cdb:"total"`
 	}
 
 	ctx := context.Background()
-	summaries, err := coordinatordb.QueryAll[KindSummary](ctx, client,
+	analytics := cdb.WithDatabase("analytics").WithReadOnly().WithTimeout(5 * time.Second)
+	res, err := analytics.Query(ctx,
 		`SELECT kind, count() AS rows, sum(amount) AS total
 		 FROM events
 		 WHERE amount >= {min:Float64}
 		 GROUP BY kind
 		 ORDER BY kind`,
 		coordinatordb.WithParam("min", 10.0),
-		coordinatordb.WithReadOnly(),
 	)
 	if err != nil {
 		log.Fatal(err)
 	}
-	for _, s := range summaries {
+	stats, err := coordinatordb.All[EventStats](res)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, s := range stats {
 		fmt.Printf("%s: %d rows, total=%s\n", s.Kind, s.Rows, s.Total)
 	}
 }
 
-func ExampleClient_PrepareBatch() {
-	client, err := coordinatordb.Open(&coordinatordb.Options{Addr: "127.0.0.1:24702"})
+func ExampleClient_Batch() {
+	cdb, err := coordinatordb.Connect("coordinatordb://127.0.0.1:24702/default")
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer client.Close()
+	defer cdb.Close()
 
 	ctx := context.Background()
-	batch, err := client.PrepareBatch(ctx,
-		"INSERT INTO events (id, kind, amount)",
+	batch, err := cdb.Batch(ctx, "events",
+		coordinatordb.WithBatchColumns("id", "kind", "amount"),
 		coordinatordb.WithBatchSize(10_000),
 	)
 	if err != nil {
@@ -80,44 +91,54 @@ func ExampleClient_PrepareBatch() {
 			log.Fatal(err)
 		}
 	}
-	if err := batch.Send(); err != nil {
-		log.Fatal(err)
-	}
-}
-
-func ExampleClient_Export() {
-	client, err := coordinatordb.Open(&coordinatordb.Options{Addr: "127.0.0.1:24702"})
+	insertRes, err := batch.Send()
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer client.Close()
+	fmt.Printf("inserted %d rows in %d batch(es)\n", insertRes.RowsSent, insertRes.Batches)
+}
 
-	var buf bytes.Buffer
-	_, err = client.Export(
+func ExampleClient_Export() {
+	cdb, err := coordinatordb.Connect("coordinatordb://127.0.0.1:24702/default")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer cdb.Close()
+
+	exp, err := cdb.WithReadOnly().Export(
 		context.Background(),
 		"SELECT id, kind, amount FROM events ORDER BY id",
 		coordinatordb.FormatParquet,
-		&buf,
-		coordinatordb.WithReadOnly(),
 	)
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer exp.Close()
+
+	if _, err := exp.SaveTo("/tmp/events.parquet"); err != nil {
+		log.Fatal(err)
+	}
 }
 
-func ExampleClient_Tx() {
-	client, err := coordinatordb.Open(&coordinatordb.Options{Addr: "127.0.0.1:24702"})
+func ExampleClient_Transaction() {
+	cdb, err := coordinatordb.Connect("coordinatordb://127.0.0.1:24702/default")
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer client.Close()
+	defer cdb.Close()
 
-	err = client.Tx(context.Background(), func(tx *coordinatordb.Tx) error {
-		if err := tx.Exec("INSERT INTO events VALUES (?, ?, ?)", 1, "purchase", coordinatordb.MustDecimal("49.50")); err != nil {
+	ctx := context.Background()
+	err = cdb.Transaction(ctx, func(tx *coordinatordb.Tx) error {
+		if _, err := tx.Exec(ctx, "INSERT INTO events VALUES (?, ?, ?)",
+			coordinatordb.WithArgs(1, "purchase", coordinatordb.MustDecimal("49.50")),
+		); err != nil {
 			return err
 		}
-		return tx.Exec("INSERT INTO audit_log VALUES (?, ?)", 1, "created")
-	})
+		return tx.WithSavepoint("audit", func(tx *coordinatordb.Tx) error {
+			_, err := tx.Exec(ctx, "INSERT INTO audit_log VALUES (?, ?)", coordinatordb.WithArgs(1, "created"))
+			return err
+		})
+	}, coordinatordb.WithTxRetries(3))
 	if err != nil {
 		log.Fatal(err)
 	}

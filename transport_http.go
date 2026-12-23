@@ -53,6 +53,26 @@ func sessionCloseHeadersFromContext(ctx context.Context) map[string]string {
 	return h
 }
 
+type pingOverrides struct {
+	timeout          time.Duration
+	noDefaultTimeout bool
+	headers          map[string]string
+}
+
+type pingOverridesKey struct{}
+
+func withPingOverrides(ctx context.Context, ov pingOverrides) context.Context {
+	return context.WithValue(ctx, pingOverridesKey{}, ov)
+}
+
+func pingOverridesFromContext(ctx context.Context) (pingOverrides, bool) {
+	if ctx == nil {
+		return pingOverrides{}, false
+	}
+	ov, ok := ctx.Value(pingOverridesKey{}).(pingOverrides)
+	return ov, ok
+}
+
 type sessionPinEntry struct {
 	idx       int
 	expiresAt time.Time
@@ -222,11 +242,19 @@ func (t *httpTransport) Ping(ctx context.Context) (PingResult, error) {
 }
 
 func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) (PingResult, error) {
+	ov, hasOv := pingOverridesFromContext(ctx)
 	timeout := t.cfg.queryTimeout
+	if hasOv {
+		if ov.timeout > 0 {
+			timeout = ov.timeout
+		} else if ov.noDefaultTimeout {
+			timeout = 0
+		}
+	}
 	if timeout == 0 {
 		timeout = t.cfg.connectTimeout
 	}
-	ctx, cancel := t.withEffectiveTimeout(ctx, timeout)
+	ctx, cancel := t.withEffectiveTimeout(ctx, timeout, true)
 	defer cancel()
 
 	baseURL := ep.baseURL()
@@ -239,12 +267,12 @@ func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) (Pi
 	if err != nil {
 		return PingResult{}, fmt.Errorf("coordinatordb: build ping request: %w", err)
 	}
-	t.applyHeaders(req, nil)
+	t.applyHeaders(req, ov.headers)
 
 	started := time.Now()
 	resp, err := t.httpClient.Do(req)
 	if err != nil {
-		return PingResult{}, fmt.Errorf("coordinatordb: ping %s: %w", baseURL, err)
+		return PingResult{}, newConnectionError(baseURL, "ping", "ping "+baseURL, err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
@@ -253,12 +281,12 @@ func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) (Pi
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return PingResult{}, parseServerError(resp.StatusCode, string(body))
+		return PingResult{}, ParseServerError(resp.StatusCode, string(body))
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
-		return PingResult{}, fmt.Errorf("coordinatordb: read ping response from %s: %w", baseURL, err)
+		return PingResult{}, newConnectionError(baseURL, "ping", "read ping response from "+baseURL, err)
 	}
 	latency := time.Since(started)
 	msg := strings.TrimSpace(string(body))
@@ -295,7 +323,7 @@ func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exec
 				}
 				return resp, nil
 			}
-			var cdbErr *Error
+			var cdbErr *ServerError
 			if errors.As(err, &cdbErr) && cdbErr.InTransaction != nil {
 				t.sessionPin.set(req.Session.ID, idx, req.Session.Timeout)
 				return nil, err
@@ -335,7 +363,8 @@ func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exec
 }
 
 func (t *httpTransport) executeEndpoint(ctx context.Context, ep endpointConfig, req *ExecuteRequest) (*ExecuteResponse, error) {
-	ctx, cancel := t.withEffectiveTimeout(ctx, req.Timeout)
+	ctx, cancel := t.withEffectiveTimeout(ctx, req.Timeout, req.NoDefaultTimeout)
+	baseURL := ep.baseURL()
 
 	var httpReq *http.Request
 	var err error
@@ -358,7 +387,7 @@ func (t *httpTransport) executeEndpoint(ctx context.Context, ep endpointConfig, 
 	resp, err := t.httpClient.Do(httpReq)
 	if err != nil {
 		cancel()
-		return nil, fmt.Errorf("coordinatordb: execute HTTP request: %w", err)
+		return nil, newConnectionError(baseURL, "execute", "execute HTTP request", err)
 	}
 
 	inTx := parseInTransactionHeader(resp.Header.Get(headerInTransaction))
@@ -367,8 +396,8 @@ func (t *httpTransport) executeEndpoint(ctx context.Context, ep endpointConfig, 
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		_ = resp.Body.Close()
 		cancel()
-		srvErr := parseServerError(resp.StatusCode, string(body))
-		srvErr.InTransaction = inTx
+		srvErr := ParseServerError(resp.StatusCode, string(body))
+		setErrorInTransaction(srvErr, inTx)
 		return nil, srvErr
 	}
 
@@ -376,11 +405,12 @@ func (t *httpTransport) executeEndpoint(ctx context.Context, ep endpointConfig, 
 		Body:          &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancel},
 		ContentType:   resp.Header.Get("Content-Type"),
 		StatusCode:    resp.StatusCode,
+		Endpoint:      baseURL,
 		InTransaction: inTx,
 	}, nil
 }
 
-func (t *httpTransport) Insert(ctx context.Context, req *InsertRequest) error {
+func (t *httpTransport) Insert(ctx context.Context, req *InsertRequest) (*InsertResponse, error) {
 	// Detect if Body can be replayed across failover attempts (io.ReadSeeker).
 	seeker, canSeek := req.Body.(io.ReadSeeker)
 	var startPos int64
@@ -394,40 +424,40 @@ func (t *httpTransport) Insert(ctx context.Context, req *InsertRequest) error {
 
 	if req.Session != nil && req.Session.ID != "" {
 		if pinned, ok := t.sessionPin.get(req.Session.ID); ok {
-			err := t.insertEndpoint(ctx, t.endpoints[pinned], req)
+			resp, err := t.insertEndpoint(ctx, t.endpoints[pinned], req)
 			if err == nil {
 				t.sessionPin.touch(req.Session.ID, req.Session.Timeout)
 			}
-			return err
+			return resp, err
 		}
 		start := t.currentEndpointIndex()
 		var lastErr error
 		for offset := 0; offset < len(t.endpoints); offset++ {
 			if offset > 0 && canSeek {
 				if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
-					return lastErr
+					return nil, lastErr
 				}
 			}
 			idx := (start + offset) % len(t.endpoints)
-			err := t.insertEndpoint(ctx, t.endpoints[idx], req)
+			resp, err := t.insertEndpoint(ctx, t.endpoints[idx], req)
 			if err == nil {
 				t.sessionPin.set(req.Session.ID, idx, req.Session.Timeout)
 				if idx != start {
 					t.activeIdx.Store(uint64(idx))
 				}
-				return nil
+				return resp, nil
 			}
-			var cdbErr *Error
+			var cdbErr *ServerError
 			if errors.As(err, &cdbErr) && cdbErr.InTransaction != nil {
 				t.sessionPin.set(req.Session.ID, idx, req.Session.Timeout)
-				return err
+				return nil, err
 			}
 			lastErr = err
 			if !canSeek || req.Session.Check || offset+1 >= len(t.endpoints) || !shouldFailoverWrite(ctx, err) {
-				return err
+				return nil, err
 			}
 		}
-		return lastErr
+		return nil, lastErr
 	}
 
 	start := t.currentEndpointIndex()
@@ -435,53 +465,59 @@ func (t *httpTransport) Insert(ctx context.Context, req *InsertRequest) error {
 	for offset := 0; offset < len(t.endpoints); offset++ {
 		if offset > 0 && canSeek {
 			if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
-				return lastErr
+				return nil, lastErr
 			}
 		}
 		idx := (start + offset) % len(t.endpoints)
-		err := t.insertEndpoint(ctx, t.endpoints[idx], req)
+		resp, err := t.insertEndpoint(ctx, t.endpoints[idx], req)
 		if err == nil {
 			if idx != start {
 				t.activeIdx.Store(uint64(idx))
 			}
-			return nil
+			return resp, nil
 		}
 		lastErr = err
 		if !canSeek || offset+1 >= len(t.endpoints) || !shouldFailoverWrite(ctx, err) {
-			return err
+			return nil, err
 		}
 	}
-	return lastErr
+	return nil, lastErr
 }
 
-func (t *httpTransport) insertEndpoint(ctx context.Context, ep endpointConfig, req *InsertRequest) error {
-	ctx, cancel := t.withEffectiveTimeout(ctx, req.Timeout)
+func (t *httpTransport) insertEndpoint(ctx context.Context, ep endpointConfig, req *InsertRequest) (*InsertResponse, error) {
+	ctx, cancel := t.withEffectiveTimeout(ctx, req.Timeout, req.NoDefaultTimeout)
 	defer cancel()
 
+	baseURL := ep.baseURL()
 	endpoint := t.buildQueryURL(ep, req.Database, req.Query, req.Params, req.Session)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, req.Body)
 	if err != nil {
-		return fmt.Errorf("coordinatordb: build INSERT HTTP request: %w", err)
+		return nil, fmt.Errorf("coordinatordb: build INSERT HTTP request: %w", err)
 	}
 	t.applyHeaders(httpReq, req.Headers)
 	httpReq.Header.Set("Content-Type", "application/octet-stream")
 
 	resp, err := t.httpClient.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("coordinatordb: execute INSERT HTTP request: %w", err)
+		return nil, newConnectionError(baseURL, "insert", "execute INSERT HTTP request", err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		_ = resp.Body.Close()
 	}()
 
+	inTx := parseInTransactionHeader(resp.Header.Get(headerInTransaction))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		srvErr := parseServerError(resp.StatusCode, string(body))
-		srvErr.InTransaction = parseInTransactionHeader(resp.Header.Get(headerInTransaction))
-		return srvErr
+		srvErr := ParseServerError(resp.StatusCode, string(body))
+		setErrorInTransaction(srvErr, inTx)
+		return nil, srvErr
 	}
-	return nil
+	return &InsertResponse{
+		StatusCode:    resp.StatusCode,
+		Endpoint:      baseURL,
+		InTransaction: inTx,
+	}, nil
 }
 
 func (t *httpTransport) CloseSession(ctx context.Context, sessionID string) error {
@@ -493,6 +529,7 @@ func (t *httpTransport) CloseSession(ctx context.Context, sessionID string) erro
 		idx = pinned
 	}
 	ep := t.endpoints[idx]
+	baseURL := ep.baseURL()
 
 	timeout := 5 * time.Second
 	if t.cfg.connectTimeout > 0 && t.cfg.connectTimeout < timeout {
@@ -502,7 +539,7 @@ func (t *httpTransport) CloseSession(ctx context.Context, sessionID string) erro
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	endpoint := ep.baseURL() + "/?session_id=" + url.QueryEscape(sessionID) + "&session_close=1"
+	endpoint := baseURL + "/?session_id=" + url.QueryEscape(sessionID) + "&session_close=1"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
 	if err != nil {
 		return fmt.Errorf("coordinatordb: build session close request: %w", err)
@@ -511,7 +548,7 @@ func (t *httpTransport) CloseSession(ctx context.Context, sessionID string) erro
 
 	resp, err := t.httpClient.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("coordinatordb: close session %q: %w", sessionID, err)
+		return newConnectionError(baseURL, "close_session", fmt.Sprintf("close session %q", sessionID), err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
@@ -520,7 +557,7 @@ func (t *httpTransport) CloseSession(ctx context.Context, sessionID string) erro
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return parseServerError(resp.StatusCode, string(body))
+		return ParseServerError(resp.StatusCode, string(body))
 	}
 	return nil
 }
@@ -547,9 +584,9 @@ func (t *httpTransport) applyHeaders(req *http.Request, extra map[string]string)
 	}
 }
 
-func (t *httpTransport) withEffectiveTimeout(ctx context.Context, override time.Duration) (context.Context, context.CancelFunc) {
+func (t *httpTransport) withEffectiveTimeout(ctx context.Context, override time.Duration, noDefault bool) (context.Context, context.CancelFunc) {
 	timeout := override
-	if timeout <= 0 {
+	if timeout <= 0 && !noDefault {
 		timeout = t.cfg.queryTimeout
 	}
 	if timeout <= 0 {
@@ -621,7 +658,7 @@ func shouldFailoverRead(ctx context.Context, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	var cdbErr *Error
+	var cdbErr *ServerError
 	if errors.As(err, &cdbErr) {
 		switch cdbErr.Code {
 		case ErrCodeNotMetastoreLeader,
@@ -633,7 +670,10 @@ func shouldFailoverRead(ctx context.Context, err error) bool {
 		}
 		return cdbErr.HTTPStatus == http.StatusServiceUnavailable || cdbErr.HTTPStatus == http.StatusBadGateway
 	}
-	// Network / dial / connection reset errors on read-only queries can fail over safely.
+	var connErr *ConnectionError
+	if errors.As(err, &connErr) {
+		return true
+	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) {
 		return true
@@ -649,7 +689,7 @@ func shouldFailoverWrite(ctx context.Context, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	var cdbErr *Error
+	var cdbErr *ServerError
 	if errors.As(err, &cdbErr) {
 		switch cdbErr.Code {
 		case ErrCodeNotMetastoreLeader,
@@ -659,7 +699,11 @@ func shouldFailoverWrite(ctx context.Context, err error) bool {
 		}
 		return false
 	}
-	// Only fail over writes when the TCP dial itself failed (request never reached the node).
+	// Only fail over writes when the TCP dial/DNS failed (request never reached the node).
+	var connErr *ConnectionError
+	if errors.As(err, &connErr) {
+		return connErr.DialFailed
+	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
 		return true

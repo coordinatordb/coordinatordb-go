@@ -10,8 +10,10 @@ import (
 	"io"
 	"net/netip"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Batch streams rows into CoordinatorDB via a chunked HTTP INSERT request with
@@ -19,7 +21,7 @@ import (
 //
 // Typical usage:
 //
-//	batch, err := client.PrepareBatch(ctx, "INSERT INTO events (id, kind, amount)")
+//	batch, err := cdb.Batch(ctx, "events", coordinatordb.WithBatchColumns("id", "kind", "amount"))
 //	if err != nil {
 //		return err
 //	}
@@ -30,49 +32,81 @@ import (
 //			return err
 //		}
 //	}
-//	if err := batch.Send(); err != nil {
-//		return err
-//	}
+//	res, err := batch.Send()
 type Batch struct {
-	client  *Client
-	session *Session // optional stateful HTTP session binding
-	ctx     context.Context
-	cfg     batchConfig
-	query   string
-	columns []string // optional column list extracted from "INSERT INTO tbl (c1, c2)"
+	client    *Client
+	session   *Session // optional stateful HTTP session binding
+	ctx       context.Context
+	cfg       batchConfig
+	baseQuery string // "INSERT INTO ..." without trailing " FORMAT <fmt>"
+	query     string // "INSERT INTO ... FORMAT <fmt>"
+	columns   []string
+	fromTable bool
 
-	mu       sync.Mutex
-	pw       *io.PipeWriter
-	bw       *bufio.Writer
-	doneCh   chan error
-	inFlight bool
-	pending  int
-	rowsSent int64
-	closed   bool
-	aborted  bool
-	firstErr error
-	rowBuf   []byte
+	mu             sync.Mutex
+	started        time.Time
+	pw             *io.PipeWriter
+	bw             *bufio.Writer
+	doneCh         chan batchFlushResult
+	inFlight       bool
+	pending        int
+	rowsSent       int64
+	batches        int
+	lastEndpoint   string
+	lastHTTPStatus int
+	lastInTx       *bool
+	closed         bool
+	aborted        bool
+	firstErr       error
+	rowBuf         []byte
 }
 
-func newBatch(ctx context.Context, client *Client, session *Session, insertSQL string, opts ...BatchOption) (*Batch, error) {
+type batchFlushResult struct {
+	resp *InsertResponse
+	err  error
+}
+
+func newBatch(ctx context.Context, client *Client, session *Session, target string, opts ...BatchOption) (*Batch, error) {
 	cfg := applyBatchOptions(opts)
 	if cfg.format != FormatSQLValues && cfg.format != FormatTSV {
-		return nil, fmt.Errorf("coordinatordb: unsupported batch format %q (supported: FormatSQLValues, FormatTSV)", cfg.format)
+		return nil, fmt.Errorf("%w: unsupported batch format %q (supported: FormatSQLValues, FormatTSV)", ErrInvalidConfig, cfg.format)
 	}
 
-	prefix, cols, err := normalizeBatchInsertSQL(insertSQL, cfg.format)
-	if err != nil {
-		return nil, err
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%w: Batch target cannot be empty", ErrInvalidConfig)
+	}
+
+	var baseQuery string
+	var cols []string
+	var fromTable bool
+	if strings.EqualFold(leadingKeyword(trimmed), "INSERT") {
+		var err error
+		baseQuery, cols, err = normalizeBatchInsertBase(trimmed)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		baseQuery, err = buildQuotedInsertTarget(trimmed, cfg.columns)
+		if err != nil {
+			return nil, err
+		}
+		cols = append([]string(nil), cfg.columns...)
+		fromTable = true
 	}
 
 	return &Batch{
-		client:  client,
-		session: session,
-		ctx:     ctx,
-		cfg:     cfg,
-		query:   prefix,
-		columns: cols,
-		rowBuf:  make([]byte, 0, 512),
+		client:    client,
+		session:   session,
+		ctx:       ctx,
+		cfg:       cfg,
+		baseQuery: baseQuery,
+		query:     baseQuery + " FORMAT " + string(cfg.format),
+		columns:   cols,
+		fromTable: fromTable,
+		started:   time.Now(),
+		rowBuf:    make([]byte, 0, 512),
 	}, nil
 }
 
@@ -80,7 +114,10 @@ func newBatch(ctx context.Context, client *Client, session *Session, insertSQL s
 func (b *Batch) Append(values ...any) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.appendLocked(values)
+}
 
+func (b *Batch) appendLocked(values []any) error {
 	if b.closed || b.aborted {
 		return ErrClosed
 	}
@@ -120,7 +157,7 @@ func (b *Batch) Append(values ...any) error {
 // AppendStruct extracts field values from a struct (or pointer to struct) and
 // appends them as a row.
 //
-// If the INSERT statement specifies an explicit column list (such as
+// If the batch specifies an explicit column list (via [WithBatchColumns] or
 // "INSERT INTO events (id, kind, amount)"), fields are matched by `cdb:"..."` /
 // `db:"..."` tags or field names in that exact column order. Otherwise, exported
 // struct fields are appended in declaration order.
@@ -140,6 +177,9 @@ func (b *Batch) AppendStruct(src any) error {
 	}
 
 	mapping := getStructMapping(rv.Type())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	var values []any
 	if len(b.columns) > 0 {
 		values = make([]any, len(b.columns))
@@ -156,7 +196,62 @@ func (b *Batch) AppendStruct(src any) error {
 			values[i] = readFieldValue(rv, fi.index)
 		}
 	}
-	return b.Append(values...)
+	return b.appendLocked(values)
+}
+
+// AppendMap appends a row keyed by column name.
+//
+// If the batch already has an explicit column list, values are extracted in
+// that column order (missing keys bind as SQL NULL). If the batch was opened
+// with a table name without explicit columns and no rows have been written yet,
+// sorted keys from the first map establish the column list automatically.
+func (b *Batch) AppendMap(row map[string]any) error {
+	if len(row) == 0 {
+		return errors.New("coordinatordb: Batch.AppendMap requires a non-empty map")
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.closed || b.aborted {
+		return ErrClosed
+	}
+	if b.firstErr != nil {
+		return b.firstErr
+	}
+
+	if len(b.columns) == 0 {
+		if b.inFlight || b.rowsSent > 0 || !b.fromTable {
+			return fmt.Errorf("%w: Batch.AppendMap requires explicit columns when appending to an active or raw-SQL batch", ErrInvalidConfig)
+		}
+		cols := make([]string, 0, len(row))
+		for k := range row {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("%w: column name cannot be empty", ErrInvalidConfig)
+			}
+			cols = append(cols, k)
+		}
+		sort.Strings(cols)
+		var sb strings.Builder
+		sb.WriteString(b.baseQuery)
+		sb.WriteString(" (")
+		for i, col := range cols {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(QuoteIdentifier(col))
+		}
+		sb.WriteByte(')')
+		b.columns = cols
+		b.baseQuery = sb.String()
+		b.query = b.baseQuery + " FORMAT " + string(b.cfg.format)
+	}
+
+	values := make([]any, len(b.columns))
+	for i, col := range b.columns {
+		values[i] = row[col]
+	}
+	return b.appendLocked(values)
 }
 
 // Flush finishes the current in-flight INSERT request and waits for server
@@ -175,24 +270,42 @@ func (b *Batch) Flush() error {
 }
 
 // Send flushes any remaining buffered rows, waits for the server to commit the
-// INSERT, and closes the batch. Calling Send with zero pending rows succeeds.
-func (b *Batch) Send() error {
+// INSERT, closes the batch, and returns [*InsertResult] with [ResponseMeta].
+// Calling Send with zero pending rows succeeds and returns an empty InsertResult.
+func (b *Batch) Send() (*InsertResult, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if b.aborted {
-		return ErrClosed
+		return nil, ErrClosed
 	}
 	if b.closed {
-		return b.firstErr
+		if b.firstErr != nil {
+			return nil, b.firstErr
+		}
+		return b.resultLocked(), nil
 	}
 	err := b.flushLocked()
 	b.closed = true
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return b.resultLocked(), nil
+}
+
+func (b *Batch) resultLocked() *InsertResult {
+	return &InsertResult{
+		RowsSent:      b.rowsSent,
+		Batches:       b.batches,
+		Endpoint:      b.lastEndpoint,
+		Duration:      time.Since(b.started),
+		HTTPStatus:    b.lastHTTPStatus,
+		InTransaction: b.lastInTx,
+	}
 }
 
 // Abort cancels any in-flight streaming INSERT without committing pending rows.
-// Safe to call in a defer after [Client.PrepareBatch]; it is a no-op once [Batch.Send] completes.
+// Safe to call in a defer after [Executor.Batch]; it is a no-op once [Batch.Send] completes.
 func (b *Batch) Abort() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -224,30 +337,41 @@ func (b *Batch) ensureStreamLocked() error {
 		return nil
 	}
 	pr, pw := io.Pipe()
-	doneCh := make(chan error, 1)
+	doneCh := make(chan batchFlushResult, 1)
 
 	db := b.cfg.database
 	if db == "" && b.session == nil {
 		db = b.client.cfg.database
 	}
 
+	timeout := b.cfg.timeout
+	noDefaultTimeout := false
+	if timeout <= 0 {
+		timeout = b.client.cfg.queryTimeout
+		if timeout == 0 && b.client.timeoutOverridden {
+			noDefaultTimeout = true
+		}
+	}
+
 	req := &InsertRequest{
-		Database: db,
-		Query:    b.query,
-		Headers:  b.cfg.headers,
-		Body:     pr,
-		Timeout:  b.cfg.timeout,
+		Database:         db,
+		Query:            b.query,
+		Headers:          mergeHeadersCaseInsensitive(b.client.cfg.headers, b.cfg.headers),
+		Body:             pr,
+		Timeout:          timeout,
+		NoDefaultTimeout: noDefaultTimeout,
 	}
 
 	go func() {
+		var resp *InsertResponse
 		var err error
 		if b.session != nil {
-			err = b.session.executeInsert(b.ctx, req)
+			resp, err = b.session.executeInsert(b.ctx, req)
 		} else {
-			err = b.client.transport.Insert(b.ctx, req)
+			resp, err = b.client.dispatchInsert(b.ctx, req)
 		}
 		_ = pr.Close()
-		doneCh <- err
+		doneCh <- batchFlushResult{resp: resp, err: err}
 	}()
 
 	b.pw = pw
@@ -263,7 +387,7 @@ func (b *Batch) flushLocked() error {
 	}
 	flushErr := b.bw.Flush()
 	closeErr := b.pw.Close()
-	serverErr := <-b.doneCh
+	res := <-b.doneCh
 
 	flushedRows := b.pending
 	b.inFlight = false
@@ -271,9 +395,9 @@ func (b *Batch) flushLocked() error {
 	b.bw = nil
 	b.pending = 0
 
-	if serverErr != nil {
-		b.firstErr = serverErr
-		return serverErr
+	if res.err != nil {
+		b.firstErr = res.err
+		return res.err
 	}
 	if flushErr != nil {
 		b.firstErr = flushErr
@@ -284,19 +408,25 @@ func (b *Batch) flushLocked() error {
 		return closeErr
 	}
 	b.rowsSent += int64(flushedRows)
+	b.batches++
+	if res.resp != nil {
+		b.lastEndpoint = res.resp.Endpoint
+		b.lastHTTPStatus = res.resp.StatusCode
+		b.lastInTx = res.resp.InTransaction
+	}
 	return nil
 }
 
 func (b *Batch) handleWriteErrorLocked(writeErr error) error {
 	_ = b.pw.CloseWithError(writeErr)
-	serverErr := <-b.doneCh
+	res := <-b.doneCh
 	b.inFlight = false
 	b.pw = nil
 	b.bw = nil
 	b.pending = 0
-	if serverErr != nil {
-		b.firstErr = serverErr
-		return serverErr
+	if res.err != nil {
+		b.firstErr = res.err
+		return res.err
 	}
 	b.firstErr = writeErr
 	return writeErr
@@ -386,13 +516,12 @@ func formatTSVCellValue(v any) (string, bool, error) {
 	return s, false, nil
 }
 
-// normalizeBatchInsertSQL accepts "INSERT INTO tbl [(cols)] [SETTINGS ...] [VALUES | FORMAT ...]"
-// and produces a clean "INSERT INTO tbl [(cols)] [SETTINGS ...] FORMAT <fmt>" query prefix plus
-// any explicitly listed column names.
-func normalizeBatchInsertSQL(insertSQL string, format Format) (string, []string, error) {
+// normalizeBatchInsertBase strips trailing semicolons and any trailing FORMAT or VALUES
+// clause from an "INSERT INTO ..." statement and extracts any explicit column list.
+func normalizeBatchInsertBase(insertSQL string) (string, []string, error) {
 	trimmed := strings.TrimSpace(stripTrailingSemicolons(insertSQL))
 	if !strings.EqualFold(leadingKeyword(trimmed), "INSERT") {
-		return "", nil, fmt.Errorf("coordinatordb: PrepareBatch requires an INSERT statement, got %q", insertSQL)
+		return "", nil, fmt.Errorf("%w: Batch requires a table name or INSERT statement, got %q", ErrInvalidConfig, insertSQL)
 	}
 
 	// Strip trailing FORMAT <name> or VALUES if caller included them.
@@ -405,7 +534,7 @@ func normalizeBatchInsertSQL(insertSQL string, format Format) (string, []string,
 	}
 
 	cols := extractInsertColumnList(trimmed)
-	return trimmed + " FORMAT " + string(format), cols, nil
+	return trimmed, cols, nil
 }
 
 // extractInsertColumnList parses column names from "INSERT INTO [db.]tbl (c1, c2, ...) [SETTINGS ...]".

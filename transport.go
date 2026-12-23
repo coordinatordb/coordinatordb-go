@@ -37,9 +37,9 @@ type Transport interface {
 	// Callers must close ExecuteResponse.Body when finished.
 	Execute(ctx context.Context, req *ExecuteRequest) (*ExecuteResponse, error)
 
-	// Insert streams a formatted INSERT body (such as VALUES, TSV, JSONLines,
-	// CSV, or Parquet) to the server.
-	Insert(ctx context.Context, req *InsertRequest) error
+	// Insert streams a formatted INSERT body (such as sql_values, tsv, json_lines,
+	// csv, or parquet) to the server and returns response metadata.
+	Insert(ctx context.Context, req *InsertRequest) (*InsertResponse, error)
 
 	// CloseSession explicitly closes a stateful server-side HTTP session
 	// (POST /?session_id=<id>&session_close=1), immediately rolling back any
@@ -86,6 +86,10 @@ type ExecuteRequest struct {
 
 	// Timeout optionally overrides the client's default query timeout.
 	Timeout time.Duration
+
+	// NoDefaultTimeout prevents the transport from applying its default
+	// QueryTimeout when Timeout == 0 (used by scoped Client.WithTimeout(0)).
+	NoDefaultTimeout bool
 }
 
 // ExecuteResponse holds the streaming response returned by [Transport.Execute].
@@ -98,6 +102,9 @@ type ExecuteResponse struct {
 
 	// StatusCode is the HTTP response status code (0 for non-HTTP transports).
 	StatusCode int
+
+	// Endpoint is the base URL of the responding CoordinatorDB node.
+	Endpoint string
 
 	// InTransaction reports the server's X-CoordinatorDB-In-Transaction header
 	// value on stateful HTTP session responses (nil for stateless requests).
@@ -126,4 +133,21 @@ type InsertRequest struct {
 
 	// Timeout optionally overrides the client's default query timeout.
 	Timeout time.Duration
+
+	// NoDefaultTimeout prevents the transport from applying its default
+	// QueryTimeout when Timeout == 0 (used by scoped Client.WithTimeout(0)).
+	NoDefaultTimeout bool
+}
+
+// InsertResponse holds metadata returned by [Transport.Insert].
+type InsertResponse struct {
+	// StatusCode is the HTTP response status code (0 for non-HTTP transports).
+	StatusCode int
+
+	// Endpoint is the base URL of the responding CoordinatorDB node.
+	Endpoint string
+
+	// InTransaction reports the server's X-CoordinatorDB-In-Transaction header
+	// value on stateful HTTP session responses (nil for stateless requests).
+	InTransaction *bool
 }

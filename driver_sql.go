@@ -27,7 +27,7 @@ func Driver() driver.Driver {
 // Connector creates a [database/sql/driver.Connector] from strongly-typed [*Options]
 // for use with [database/sql.OpenDB].
 func Connector(opts *Options) (driver.Connector, error) {
-	client, err := Open(opts)
+	client, err := NewClient(opts)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +90,7 @@ var (
 )
 
 func (c *sqlConnector) Connect(_ context.Context) (driver.Conn, error) {
-	if c.client.closed.Load() {
+	if c.client.IsClosed() {
 		return nil, driver.ErrBadConn
 	}
 	return &sqlConn{
@@ -127,7 +127,7 @@ var (
 )
 
 func (c *sqlConn) Ping(ctx context.Context) error {
-	if c.closed || c.client.closed.Load() {
+	if c.closed || c.client.IsClosed() {
 		return driver.ErrBadConn
 	}
 	_, err := c.client.Ping(ctx)
@@ -135,11 +135,11 @@ func (c *sqlConn) Ping(ctx context.Context) error {
 }
 
 func (c *sqlConn) IsValid() bool {
-	return !c.closed && !c.client.closed.Load()
+	return !c.closed && !c.client.IsClosed()
 }
 
 func (c *sqlConn) ResetSession(ctx context.Context) error {
-	if c.closed || c.client.closed.Load() {
+	if c.closed || c.client.IsClosed() {
 		return driver.ErrBadConn
 	}
 	if c.activeTx != nil {
@@ -179,7 +179,7 @@ func (c *sqlConn) Begin() (driver.Tx, error) {
 }
 
 func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	if c.closed || c.client.closed.Load() {
+	if c.closed || c.client.IsClosed() {
 		return nil, driver.ErrBadConn
 	}
 	if c.activeTx != nil {
@@ -199,7 +199,7 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx
 		txOpts = append(txOpts, WithTxReadOnly())
 	}
 
-	tx, err := c.client.BeginTx(ctx, txOpts...)
+	tx, err := c.client.BeginTransaction(ctx, txOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -225,18 +225,13 @@ func (c *sqlConn) ExecContext(ctx context.Context, query string, args []driver.N
 
 	if c.activeTx != nil {
 		if c.activeTx.readOnly && !isTransactionBoundary(query) {
-			return nil, &Error{
-				Code:       ErrCodeReadOnly,
-				Name:       "READ_ONLY",
-				Message:    "Cannot execute write statement inside read-only transaction",
-				HTTPStatus: 403,
-			}
+			return nil, newReadOnlyError("Cannot execute write statement inside read-only transaction")
 		}
 		opts, boundSQL, err := c.buildQueryOpts(query, args, false)
 		if err != nil {
 			return nil, err
 		}
-		if err := c.activeTx.tx.ExecContext(ctx, boundSQL, opts...); err != nil {
+		if _, err := c.activeTx.tx.Exec(ctx, boundSQL, opts...); err != nil {
 			return nil, err
 		}
 		if dbName, ok := parseUseDatabase(boundSQL); ok {
@@ -246,7 +241,7 @@ func (c *sqlConn) ExecContext(ctx context.Context, query string, args []driver.N
 	}
 
 	if dbName, ok := parseUseDatabase(query); ok {
-		if err := c.client.Exec(ctx, "SELECT 1", WithDatabase(dbName), WithReadOnly()); err != nil {
+		if _, err := c.client.Exec(ctx, "SELECT 1", WithDatabase(dbName), WithReadOnly()); err != nil {
 			return nil, err
 		}
 		c.database = dbName
@@ -257,7 +252,7 @@ func (c *sqlConn) ExecContext(ctx context.Context, query string, args []driver.N
 	if err != nil {
 		return nil, err
 	}
-	if err := c.client.Exec(ctx, boundSQL, opts...); err != nil {
+	if _, err := c.client.Exec(ctx, boundSQL, opts...); err != nil {
 		return nil, err
 	}
 	return driver.RowsAffected(0), nil
@@ -273,26 +268,26 @@ func (c *sqlConn) QueryContext(ctx context.Context, query string, args []driver.
 		if err != nil {
 			return nil, err
 		}
-		rows, err := c.activeTx.tx.Query(ctx, boundSQL, opts...)
+		res, err := c.activeTx.tx.Query(ctx, boundSQL, opts...)
 		if err != nil {
 			return nil, err
 		}
-		return &sqlRows{rows: rows}, nil
+		return &sqlRows{rows: res.rows}, nil
 	}
 
 	opts, boundSQL, err := c.buildQueryOpts(query, args, true)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := c.client.Query(ctx, boundSQL, opts...)
+	res, err := c.client.Query(ctx, boundSQL, opts...)
 	if err != nil {
 		return nil, err
 	}
-	return &sqlRows{rows: rows}, nil
+	return &sqlRows{rows: res.rows}, nil
 }
 
-func (c *sqlConn) buildQueryOpts(query string, args []driver.NamedValue, includeDatabase bool) ([]QueryOption, string, error) {
-	var opts []QueryOption
+func (c *sqlConn) buildQueryOpts(query string, args []driver.NamedValue, includeDatabase bool) ([]RequestOption, string, error) {
+	var opts []RequestOption
 	if includeDatabase {
 		opts = append(opts, WithDatabase(c.database))
 	}

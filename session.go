@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -16,20 +17,25 @@ import (
 // (backed by CoordinatorDB's session_id / session_timeout / session_check /
 // session_close HTTP protocol).
 //
-// A Session preserves open transactions, savepoints, USE <database>, SET
-// settings, temporary tables, and PREPARE / EXECUTE / DEALLOCATE across
+// Session implements the unified 5-method [Executor] interface ([Session.Query],
+// [Session.Exec], [Session.Insert], [Session.Batch], [Session.Export]) and
+// preserves open transactions ([Session.Transaction],
+// [Session.BeginTransaction]), USE <database> ([Session.UseDatabase]),
+// SET settings ([Session.Set]), temporary tables, and prepared statements
+// ([Session.Prepare], [Session.ExecutePrepared], [Session.Deallocate]) across
 // sequential HTTP requests.
 //
 // CoordinatorDB enforces exclusive access per session_id; Session serializes
-// operations safely. Always call [Session.Close] when finished so server-side
-// resources and any uncommitted transaction are released immediately.
+// operations safely. Prefer [Client.Session] for automatic cleanup, or open a
+// manual session via [Client.OpenSession] and always call [Session.Close].
 type Session struct {
-	client    *Client
-	id        string
-	timeout   time.Duration
-	initialDB string
-	readOnly  bool
-	headers   map[string]string
+	client     *Client
+	id         string
+	timeout    time.Duration
+	initialDB  string
+	readOnly   bool
+	rawStrings bool
+	headers    map[string]string
 
 	mu            sync.Mutex
 	established   bool
@@ -72,12 +78,13 @@ func newSession(client *Client, opts ...SessionOption) (*Session, error) {
 	}
 
 	return &Session{
-		client:    client,
-		id:        id,
-		timeout:   timeout,
-		initialDB: db,
-		readOnly:  ro,
-		headers:   cloneStringMap(cfg.headers),
+		client:     client,
+		id:         id,
+		timeout:    timeout,
+		initialDB:  db,
+		readOnly:   ro,
+		rawStrings: client.cfg.rawStrings,
+		headers:    mergeHeadersCaseInsensitive(client.cfg.headers, cfg.headers),
 	}, nil
 }
 
@@ -94,126 +101,303 @@ func (s *Session) InTransaction() bool {
 	return s.inTransaction
 }
 
-// Exec executes a SQL statement inside this stateful session.
-func (s *Session) Exec(ctx context.Context, query string, opts ...QueryOption) error {
-	resp, err := s.execute(ctx, query, "", opts, false, false)
-	if err != nil {
-		return err
+// IsClosed reports whether this session (or its underlying client) has been
+// closed.
+func (s *Session) IsClosed() bool {
+	if s == nil {
+		return true
 	}
-	_, copyErr := io.Copy(io.Discard, resp.Body)
-	closeErr := resp.Body.Close()
-	if copyErr != nil {
-		return copyErr
-	}
-	return closeErr
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	return closed || s.client.IsClosed()
 }
 
-// Query executes a SQL query inside this stateful session and returns a
-// streaming [*Rows] cursor. Always call rows.Close() before issuing the next
-// statement on the same session; otherwise subsequent operations return
-// [ErrSessionBusy].
-func (s *Session) Query(ctx context.Context, query string, opts ...QueryOption) (*Rows, error) {
-	qCfg := applyQueryOptions(opts)
-	if qCfg.format != "" && qCfg.format != FormatTSVWithNamesAndTypes {
-		return nil, fmt.Errorf("coordinatordb: Query requires %s (got WithFormat(%q)); use Export for other formats", FormatTSVWithNamesAndTypes, qCfg.format)
-	}
-	resp, err := s.execute(ctx, query, FormatTSVWithNamesAndTypes, opts, true, true)
+// Exec executes a DDL/DML SQL statement on this stateful session and drains
+// the HTTP response body so mid-stream HTTP 200 errors are always surfaced.
+func (s *Session) Exec(ctx context.Context, query string, opts ...RequestOption) (*ExecResult, error) {
+	started := time.Now()
+	resp, metaSQL, metaDB, metaRO, err := s.execute(ctx, query, "", opts, false, false)
 	if err != nil {
 		return nil, err
 	}
-	return newRows(resp.Body, resp.ContentType)
+	_, copyErr := io.Copy(io.Discard, resp.Body)
+	closeErr := resp.Body.Close()
+	dur := time.Since(started)
+
+	method := http.MethodPost
+	if metaRO {
+		method = http.MethodGet
+	}
+	ep := resp.Endpoint
+	if ep == "" {
+		ep = s.client.cfg.baseURL()
+	}
+	if copyErr != nil {
+		s.client.invokeErrorHooks(ctx, ErrorEvent{
+			Method:        method,
+			Endpoint:      ep,
+			Path:          "/",
+			Database:      metaDB,
+			SQL:           metaSQL,
+			ReadOnly:      metaRO,
+			SessionID:     s.id,
+			HTTPStatus:    resp.StatusCode,
+			Duration:      dur,
+			InTransaction: resp.InTransaction,
+			Err:           copyErr,
+		})
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		s.client.invokeErrorHooks(ctx, ErrorEvent{
+			Method:        method,
+			Endpoint:      ep,
+			Path:          "/",
+			Database:      metaDB,
+			SQL:           metaSQL,
+			ReadOnly:      metaRO,
+			SessionID:     s.id,
+			HTTPStatus:    resp.StatusCode,
+			Duration:      dur,
+			InTransaction: resp.InTransaction,
+			Err:           closeErr,
+		})
+		return nil, closeErr
+	}
+	s.client.invokeAfterHooks(ctx, AfterResponseEvent{
+		Method:        method,
+		Endpoint:      ep,
+		Path:          "/",
+		Database:      metaDB,
+		SQL:           metaSQL,
+		ReadOnly:      metaRO,
+		SessionID:     s.id,
+		HTTPStatus:    resp.StatusCode,
+		Duration:      dur,
+		InTransaction: resp.InTransaction,
+	})
+	return &ExecResult{
+		Endpoint:      ep,
+		Duration:      dur,
+		HTTPStatus:    resp.StatusCode,
+		InTransaction: resp.InTransaction,
+	}, nil
 }
 
-// QueryRow executes a query expected to return at most one row inside this session.
-func (s *Session) QueryRow(ctx context.Context, query string, opts ...QueryOption) *Row {
-	rows, err := s.Query(ctx, query, opts...)
+// Query executes a result-producing SQL query on this stateful session and
+// returns an O(1)-memory streaming [*QueryResult].
+func (s *Session) Query(ctx context.Context, query string, opts ...RequestOption) (*QueryResult, error) {
+	qCfg := applyRequestOptions(opts)
+	if qCfg.format != "" && qCfg.format != FormatTSVWithNamesAndTypes {
+		return nil, fmt.Errorf("%w: Query requires %s (got WithFormat(%q)); use Export for other formats", ErrInvalidConfig, FormatTSVWithNamesAndTypes, qCfg.format)
+	}
+	rawStrings := s.rawStrings
+	if qCfg.rawStrings != nil {
+		rawStrings = *qCfg.rawStrings
+	}
+
+	started := time.Now()
+	resp, metaSQL, metaDB, metaRO, err := s.execute(ctx, query, FormatTSVWithNamesAndTypes, opts, true, true)
 	if err != nil {
-		return &Row{err: err}
+		return nil, err
 	}
-	return &Row{rows: rows}
-}
-
-// Export executes query inside this session in the requested [Format] and
-// streams raw bytes into dst.
-func (s *Session) Export(ctx context.Context, query string, format Format, dst io.Writer, opts ...QueryOption) (int64, error) {
-	if format == "" {
-		return 0, errors.New("coordinatordb: Export requires a non-empty Format")
+	rows, err := newRowsWithOptions(resp.Body, resp.ContentType, rawStrings)
+	dur := time.Since(started)
+	method := http.MethodPost
+	if metaRO {
+		method = http.MethodGet
 	}
-	if dst == nil {
-		return 0, errors.New("coordinatordb: Export destination writer is nil")
+	ep := resp.Endpoint
+	if ep == "" {
+		ep = s.client.cfg.baseURL()
 	}
-	resp, err := s.executeExport(ctx, query, format, opts)
 	if err != nil {
-		return 0, err
+		s.client.invokeErrorHooks(ctx, ErrorEvent{
+			Method:        method,
+			Endpoint:      ep,
+			Path:          "/",
+			Database:      metaDB,
+			SQL:           metaSQL,
+			ReadOnly:      metaRO,
+			SessionID:     s.id,
+			HTTPStatus:    resp.StatusCode,
+			Duration:      dur,
+			InTransaction: resp.InTransaction,
+			Err:           err,
+		})
+		return nil, err
 	}
-	defer resp.Body.Close()
-	return io.Copy(dst, resp.Body)
+	s.client.invokeAfterHooks(ctx, AfterResponseEvent{
+		Method:        method,
+		Endpoint:      ep,
+		Path:          "/",
+		Database:      metaDB,
+		SQL:           metaSQL,
+		ReadOnly:      metaRO,
+		SessionID:     s.id,
+		HTTPStatus:    resp.StatusCode,
+		Duration:      dur,
+		InTransaction: resp.InTransaction,
+	})
+	return &QueryResult{
+		rows: rows,
+		meta: ResponseMeta{
+			Endpoint:      ep,
+			Duration:      dur,
+			HTTPStatus:    resp.StatusCode,
+			InTransaction: resp.InTransaction,
+		},
+	}, nil
 }
 
-// InsertReader streams pre-formatted rows from src directly into CoordinatorDB
-// inside this stateful session (participating in any active transaction).
-func (s *Session) InsertReader(ctx context.Context, insertSQL string, format Format, src io.Reader, opts ...QueryOption) error {
+// Export streams a query result on this stateful session in any CoordinatorDB
+// output [Format], returning [*ExportResult].
+func (s *Session) Export(ctx context.Context, query string, format Format, opts ...RequestOption) (*ExportResult, error) {
 	if format == "" {
-		return errors.New("coordinatordb: InsertReader requires a non-empty Format")
+		return nil, fmt.Errorf("%w: Export requires a non-empty Format", ErrInvalidConfig)
+	}
+	started := time.Now()
+	resp, metaSQL, metaDB, metaRO, err := s.executeExport(ctx, query, format, opts)
+	if err != nil {
+		return nil, err
+	}
+	dur := time.Since(started)
+	method := http.MethodPost
+	if metaRO {
+		method = http.MethodGet
+	}
+	ep := resp.Endpoint
+	if ep == "" {
+		ep = s.client.cfg.baseURL()
+	}
+	s.client.invokeAfterHooks(ctx, AfterResponseEvent{
+		Method:        method,
+		Endpoint:      ep,
+		Path:          "/",
+		Database:      metaDB,
+		SQL:           metaSQL,
+		ReadOnly:      metaRO,
+		SessionID:     s.id,
+		HTTPStatus:    resp.StatusCode,
+		Duration:      dur,
+		InTransaction: resp.InTransaction,
+	})
+	return &ExportResult{
+		body:        resp.Body,
+		format:      format,
+		contentType: resp.ContentType,
+		meta: ResponseMeta{
+			Endpoint:      ep,
+			Duration:      dur,
+			HTTPStatus:    resp.StatusCode,
+			InTransaction: resp.InTransaction,
+		},
+	}, nil
+}
+
+// Insert inserts row slices or raw formatted payloads into table on this
+// stateful session (quoting table safely via [QuoteIdentifier]).
+func (s *Session) Insert(ctx context.Context, table string, data any, opts ...InsertOption) (*InsertResult, error) {
+	s.mu.Lock()
+	closed := s.closed || s.client.IsClosed()
+	ro := s.readOnly
+	s.mu.Unlock()
+	if closed {
+		return nil, ErrClosed
+	}
+	cfg := applyInsertOptions(opts)
+	if (cfg.readOnly != nil && *cfg.readOnly) || (cfg.readOnly == nil && ro) {
+		return nil, newReadOnlyError("Cannot execute INSERT on a read-only session")
+	}
+	return insertData(ctx, s, s.rawInsert, table, data, opts)
+}
+
+func (s *Session) rawInsert(ctx context.Context, insertSQL string, format Format, src io.Reader, cfg insertConfig) (*InsertResult, error) {
+	if format == "" {
+		return nil, fmt.Errorf("%w: Insert requires a non-empty Format", ErrInvalidConfig)
 	}
 	if src == nil {
-		return errors.New("coordinatordb: InsertReader source reader is nil")
-	}
-	qCfg := applyQueryOptions(opts)
-	if (qCfg.readOnly != nil && *qCfg.readOnly) || (qCfg.readOnly == nil && s.readOnly) {
-		return &Error{
-			Code:       ErrCodeReadOnly,
-			Name:       "READ_ONLY",
-			Message:    "Cannot execute INSERT on a read-only session",
-			HTTPStatus: 403,
-		}
+		return nil, fmt.Errorf("%w: Insert source reader is nil", ErrInvalidConfig)
 	}
 
 	prefix := strings.TrimSpace(stripTrailingSemicolons(insertSQL))
 	if !hasTrailingFormatClause(prefix) {
 		prefix = prefix + " FORMAT " + string(format)
 	}
-	params, err := formatParamsMap(qCfg.params)
+	params, err := formatParamsMap(cfg.params)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	return s.executeInsert(ctx, &InsertRequest{
-		Database: qCfg.database,
-		Query:    prefix,
-		Params:   params,
-		Headers:  qCfg.headers,
-		Body:     src,
-		Timeout:  qCfg.timeout,
+	timeout := cfg.timeout
+	noDefaultTimeout := false
+	if timeout <= 0 {
+		timeout = s.client.cfg.queryTimeout
+		if timeout == 0 && s.client.timeoutOverridden {
+			noDefaultTimeout = true
+		}
+	}
+
+	started := time.Now()
+	resp, err := s.executeInsert(ctx, &InsertRequest{
+		Database:         cfg.database,
+		Query:            prefix,
+		Params:           params,
+		Headers:          cfg.headers,
+		Body:             src,
+		Timeout:          timeout,
+		NoDefaultTimeout: noDefaultTimeout,
 	})
+	if err != nil {
+		return nil, err
+	}
+	dur := time.Since(started)
+	ep := s.client.cfg.baseURL()
+	status := http.StatusOK
+	var inTx *bool
+	if resp != nil {
+		if resp.Endpoint != "" {
+			ep = resp.Endpoint
+		}
+		if resp.StatusCode != 0 {
+			status = resp.StatusCode
+		}
+		inTx = resp.InTransaction
+	}
+	return &InsertResult{
+		RowsSent:      0,
+		Batches:       1,
+		Endpoint:      ep,
+		Duration:      dur,
+		HTTPStatus:    status,
+		InTransaction: inTx,
+	}, nil
 }
 
-// PrepareBatch starts a streaming batch insert bound to this stateful session
-// (participating in any open transaction on this session).
-func (s *Session) PrepareBatch(ctx context.Context, insertSQL string, opts ...BatchOption) (*Batch, error) {
+// Batch starts a streaming row-by-row [*Batch] insert bound to this stateful
+// session.
+func (s *Session) Batch(ctx context.Context, target string, opts ...BatchOption) (*Batch, error) {
 	s.mu.Lock()
-	closed := s.closed || s.client.closed.Load()
+	closed := s.closed || s.client.IsClosed()
 	ro := s.readOnly
 	s.mu.Unlock()
 	if closed {
 		return nil, ErrClosed
 	}
 	if ro {
-		return nil, &Error{
-			Code:       ErrCodeReadOnly,
-			Name:       "READ_ONLY",
-			Message:    "Cannot prepare batch INSERT on a read-only session",
-			HTTPStatus: 403,
-		}
+		return nil, newReadOnlyError("Cannot prepare batch INSERT on a read-only session")
 	}
-	return newBatch(ctx, s.client, s, insertSQL, opts...)
+	return newBatch(ctx, s.client, s, target, opts...)
 }
 
-// BeginTx starts an interactive MVCC Snapshot Isolation transaction on this session.
-//
-// Committing or rolling back the returned [*Tx] ends the transaction while
-// keeping this [*Session] open for further use.
-func (s *Session) BeginTx(ctx context.Context, opts ...TxOption) (*Tx, error) {
+// BeginTransaction starts a manual interactive MVCC Snapshot Isolation
+// transaction on this session (borrowing the session without closing it on
+// commit/rollback). Always defer tx.Rollback(ctx) and finish with tx.Commit(ctx).
+func (s *Session) BeginTransaction(ctx context.Context, opts ...TxOption) (*Tx, error) {
+	if s.IsClosed() {
+		return nil, ErrClosed
+	}
 	cfg := applyTxOptions(opts)
 	if err := validateTxIsolation(cfg.isolation); err != nil {
 		return nil, err
@@ -225,16 +409,90 @@ func (s *Session) BeginTx(ctx context.Context, opts ...TxOption) (*Tx, error) {
 	return startTxOnSession(ctx, s, false, ro, cfg.timeout, cfg.headers)
 }
 
-// Tx runs fn inside an interactive MVCC transaction on this session, committing
-// when fn returns nil and rolling back on error or panic. Supports [WithTxRetries].
-func (s *Session) Tx(ctx context.Context, fn func(tx *Tx) error, opts ...TxOption) error {
+// Transaction executes fn inside an interactive MVCC Snapshot Isolation
+// transaction on this session (borrowing the session without closing it).
+// Pass [WithTxRetries] to retry the callback from BEGIN on
+// [TransactionConflictError].
+func (s *Session) Transaction(ctx context.Context, fn func(tx *Tx) error, opts ...TxOption) error {
+	if s.IsClosed() {
+		return ErrClosed
+	}
 	if fn == nil {
-		return errors.New("coordinatordb: Tx callback is nil")
+		return errors.New("coordinatordb: Transaction callback is nil")
 	}
 	cfg := applyTxOptions(opts)
 	return runTxWithRetries(ctx, cfg, func() (*Tx, error) {
-		return s.BeginTx(ctx, opts...)
+		return s.BeginTransaction(ctx, opts...)
 	}, fn)
+}
+
+// UseDatabase switches the active database for this stateful session
+// ("USE <quoted_db>").
+func (s *Session) UseDatabase(ctx context.Context, db string) (*ExecResult, error) {
+	if strings.TrimSpace(db) == "" {
+		return nil, fmt.Errorf("%w: database name cannot be empty", ErrInvalidConfig)
+	}
+	return s.Exec(ctx, "USE "+QuoteIdentifier(db), WithReadWrite())
+}
+
+// Set configures a session-scoped CoordinatorDB setting
+// ("SET <quoted_setting> = <sql_literal>").
+func (s *Session) Set(ctx context.Context, setting string, value any) (*ExecResult, error) {
+	if strings.TrimSpace(setting) == "" {
+		return nil, fmt.Errorf("%w: setting name cannot be empty", ErrInvalidConfig)
+	}
+	lit, err := formatSQLLiteral(value)
+	if err != nil {
+		return nil, fmt.Errorf("coordinatordb: SET %q value: %w", setting, err)
+	}
+	return s.Exec(ctx, "SET "+QuoteIdentifier(setting)+" = "+lit, WithReadWrite())
+}
+
+// Prepare creates a session-scoped prepared statement
+// ("PREPARE <quoted_name> AS <sql>").
+func (s *Session) Prepare(ctx context.Context, name, sqlText string) (*ExecResult, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, fmt.Errorf("%w: prepared statement name cannot be empty", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(sqlText) == "" {
+		return nil, fmt.Errorf("%w: prepared statement SQL cannot be empty", ErrInvalidConfig)
+	}
+	return s.Exec(ctx, "PREPARE "+QuoteIdentifier(name)+" AS "+sqlText, WithReadWrite())
+}
+
+// ExecutePrepared executes a session-scoped prepared statement
+// ("EXECUTE <quoted_name> [(args...)]") and returns a streaming [*QueryResult].
+func (s *Session) ExecutePrepared(ctx context.Context, name string, args ...any) (*QueryResult, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, fmt.Errorf("%w: prepared statement name cannot be empty", ErrInvalidConfig)
+	}
+	var sb strings.Builder
+	sb.WriteString("EXECUTE ")
+	sb.WriteString(QuoteIdentifier(name))
+	if len(args) > 0 {
+		sb.WriteByte('(')
+		for i, arg := range args {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			lit, err := formatSQLLiteral(arg)
+			if err != nil {
+				return nil, fmt.Errorf("coordinatordb: EXECUTE %q arg %d: %w", name, i+1, err)
+			}
+			sb.WriteString(lit)
+		}
+		sb.WriteByte(')')
+	}
+	return s.Query(ctx, sb.String(), WithReadWrite())
+}
+
+// Deallocate removes a session-scoped prepared statement
+// ("DEALLOCATE PREPARE <quoted_name>").
+func (s *Session) Deallocate(ctx context.Context, name string) (*ExecResult, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, fmt.Errorf("%w: prepared statement name cannot be empty", ErrInvalidConfig)
+	}
+	return s.Exec(ctx, "DEALLOCATE PREPARE "+QuoteIdentifier(name), WithReadWrite())
 }
 
 // Close explicitly closes the server-side HTTP session (POST /?session_id=...&session_close=1),
@@ -259,7 +517,7 @@ func (s *Session) Close(ctx context.Context) error {
 		_ = activeCloser.Close()
 	}
 
-	if !established || s.client.closed.Load() {
+	if !established || s.client.IsClosed() {
 		return nil
 	}
 	if ctx == nil {
@@ -268,15 +526,15 @@ func (s *Session) Close(ctx context.Context) error {
 	if len(headers) > 0 {
 		ctx = withSessionCloseHeaders(ctx, headers)
 	}
-	return s.client.transport.CloseSession(ctx, s.id)
+	return s.client.root.transport.CloseSession(ctx, s.id)
 }
 
-func (s *Session) execute(ctx context.Context, query string, defaultFormat Format, opts []QueryOption, useFormat bool, trackStream bool) (*ExecuteResponse, error) {
-	qCfg := applyQueryOptions(opts)
+func (s *Session) execute(ctx context.Context, query string, defaultFormat Format, opts []RequestOption, useFormat bool, trackStream bool) (*ExecuteResponse, string, string, bool, error) {
+	qCfg := applyRequestOptions(opts)
 
 	boundSQL, err := bindPositional(query, qCfg.args)
 	if err != nil {
-		return nil, err
+		return nil, "", "", false, err
 	}
 
 	preparedSQL := boundSQL
@@ -288,22 +546,22 @@ func (s *Session) execute(ctx context.Context, query string, defaultFormat Forma
 
 	params, err := formatParamsMap(qCfg.params)
 	if err != nil {
-		return nil, err
+		return nil, "", "", false, err
 	}
 
 	return s.sendExecute(ctx, preparedSQL, qCfg.database, params, qCfg.headers, qCfg.readOnly, qCfg.timeout, trackStream)
 }
 
-func (s *Session) executeExport(ctx context.Context, query string, format Format, opts []QueryOption) (*ExecuteResponse, error) {
-	qCfg := applyQueryOptions(opts)
+func (s *Session) executeExport(ctx context.Context, query string, format Format, opts []RequestOption) (*ExecuteResponse, string, string, bool, error) {
+	qCfg := applyRequestOptions(opts)
 	boundSQL, err := bindPositional(query, qCfg.args)
 	if err != nil {
-		return nil, err
+		return nil, "", "", false, err
 	}
 	preparedSQL := prepareForFormat(boundSQL, format)
 	params, err := formatParamsMap(qCfg.params)
 	if err != nil {
-		return nil, err
+		return nil, "", "", false, err
 	}
 	return s.sendExecute(ctx, preparedSQL, qCfg.database, params, qCfg.headers, qCfg.readOnly, qCfg.timeout, true)
 }
@@ -317,15 +575,15 @@ func (s *Session) sendExecute(
 	readOnlyOverride *bool,
 	timeout time.Duration,
 	trackStream bool,
-) (*ExecuteResponse, error) {
+) (*ExecuteResponse, string, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed || s.client.closed.Load() {
-		return nil, ErrClosed
+	if s.closed || s.client.IsClosed() {
+		return nil, "", "", false, ErrClosed
 	}
 	if s.activeStream {
-		return nil, ErrSessionBusy
+		return nil, "", "", false, ErrSessionBusy
 	}
 
 	sessionCheck := s.established
@@ -334,37 +592,73 @@ func (s *Session) sendExecute(
 		db = s.initialDB
 	}
 
-	// Read-only sessions send statements via HTTP GET so the server rejects
-	// DDL/DML writes with READ_ONLY; Tx explicitly overrides with WithReadWrite()
-	// for transaction control statements (BEGIN READ ONLY / COMMIT / ROLLBACK / SAVEPOINT).
 	effectiveRO := s.readOnly
 	if readOnlyOverride != nil {
 		effectiveRO = *readOnlyOverride
 	}
 	useGet := effectiveRO
 
+	effectiveTimeout := timeout
+	noDefaultTimeout := false
+	if effectiveTimeout <= 0 {
+		effectiveTimeout = s.client.cfg.queryTimeout
+		if effectiveTimeout == 0 && s.client.timeoutOverridden {
+			noDefaultTimeout = true
+		}
+	}
+
+	mergedHeaders := mergeHeadersCaseInsensitive(s.headers, reqHeaders)
 	req := &ExecuteRequest{
 		Database: db,
 		SQL:      sqlText,
 		Params:   params,
-		Headers:  mergeHeaders(s.headers, reqHeaders),
+		Headers:  mergedHeaders,
 		Session: &SessionOptions{
 			ID:      s.id,
 			Timeout: s.timeout,
 			Check:   sessionCheck,
 		},
-		ReadOnly: useGet,
-		Timeout:  timeout,
+		ReadOnly:         useGet,
+		Timeout:          effectiveTimeout,
+		NoDefaultTimeout: noDefaultTimeout,
 	}
 
-	resp, err := s.client.transport.Execute(ctx, req)
+	method := http.MethodPost
+	if useGet {
+		method = http.MethodGet
+	}
+	baseEP := s.client.cfg.baseURL()
+	started := time.Now()
+	s.client.invokeBeforeHooks(ctx, BeforeRequestEvent{
+		Method:    method,
+		Endpoint:  baseEP,
+		Path:      "/",
+		Database:  db,
+		SQL:       sqlText,
+		ReadOnly:  useGet,
+		SessionID: s.id,
+		Headers:   mergedHeaders,
+	})
+
+	resp, err := s.client.root.transport.Execute(ctx, req)
 	if err != nil {
-		var cdbErr *Error
+		var cdbErr *ServerError
 		if errors.As(err, &cdbErr) && cdbErr.InTransaction != nil {
 			s.established = true
 			s.inTransaction = *cdbErr.InTransaction
 		}
-		return nil, err
+		s.client.invokeErrorHooks(ctx, ErrorEvent{
+			Method:    method,
+			Endpoint:  baseEP,
+			Path:      "/",
+			Database:  db,
+			SQL:       sqlText,
+			ReadOnly:  useGet,
+			SessionID: s.id,
+			Duration:  time.Since(started),
+			Err:       err,
+		})
+		return nil, sqlText, db, useGet, err
 	}
 
 	s.established = true
@@ -380,7 +674,7 @@ func (s *Session) sendExecute(
 		s.activeCloser = guard
 		resp.Body = guard
 	}
-	return resp, nil
+	return resp, sqlText, db, useGet, nil
 }
 
 func (s *Session) releaseStream(guard io.Closer) {
@@ -404,15 +698,15 @@ func (g *sessionStreamGuard) Close() error {
 	return err
 }
 
-func (s *Session) executeInsert(ctx context.Context, req *InsertRequest) error {
+func (s *Session) executeInsert(ctx context.Context, req *InsertRequest) (*InsertResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed || s.client.closed.Load() {
-		return ErrClosed
+	if s.closed || s.client.IsClosed() {
+		return nil, ErrClosed
 	}
 	if s.activeStream {
-		return ErrSessionBusy
+		return nil, ErrSessionBusy
 	}
 
 	sessionCheck := s.established
@@ -423,24 +717,27 @@ func (s *Session) executeInsert(ctx context.Context, req *InsertRequest) error {
 
 	reqCopy := *req
 	reqCopy.Database = db
-	reqCopy.Headers = mergeHeaders(s.headers, req.Headers)
+	reqCopy.Headers = mergeHeadersCaseInsensitive(s.headers, req.Headers)
 	reqCopy.Session = &SessionOptions{
 		ID:      s.id,
 		Timeout: s.timeout,
 		Check:   sessionCheck,
 	}
 
-	err := s.client.transport.Insert(ctx, &reqCopy)
+	resp, err := s.client.dispatchInsert(ctx, &reqCopy)
 	if err != nil {
-		var cdbErr *Error
+		var cdbErr *ServerError
 		if errors.As(err, &cdbErr) && cdbErr.InTransaction != nil {
 			s.established = true
 			s.inTransaction = *cdbErr.InTransaction
 		}
-		return err
+		return nil, err
 	}
 	s.established = true
-	return nil
+	if resp != nil && resp.InTransaction != nil {
+		s.inTransaction = *resp.InTransaction
+	}
+	return resp, nil
 }
 
 func generateSessionID() (string, error) {
@@ -492,18 +789,20 @@ func cloneStringMap(m map[string]string) map[string]string {
 	return cp
 }
 
-func mergeHeaders(base, override map[string]string) map[string]string {
-	if len(base) == 0 {
-		return override
-	}
-	if len(override) == 0 {
-		return base
+func mergeHeadersCaseInsensitive(base, override map[string]string) map[string]string {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
 	}
 	out := make(map[string]string, len(base)+len(override))
 	for k, v := range base {
 		out[k] = v
 	}
 	for k, v := range override {
+		for existing := range out {
+			if strings.EqualFold(existing, k) {
+				delete(out, existing)
+			}
+		}
 		out[k] = v
 	}
 	return out

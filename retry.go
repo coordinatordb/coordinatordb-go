@@ -92,7 +92,7 @@ func (r *retryTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exe
 	return nil, err
 }
 
-func (r *retryTransport) Insert(ctx context.Context, req *InsertRequest) error {
+func (r *retryTransport) Insert(ctx context.Context, req *InsertRequest) (*InsertResponse, error) {
 	// Streaming INSERT bodies cannot be safely rewound or retried automatically.
 	return r.inner.Insert(ctx, req)
 }
@@ -112,9 +112,13 @@ func isRetryableTransportError(ctx context.Context, err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	var cdbErr *Error
+	var cdbErr *ServerError
 	if errors.As(err, &cdbErr) {
 		return cdbErr.IsRetryable()
+	}
+	var connErr *ConnectionError
+	if errors.As(err, &connErr) {
+		return true
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {

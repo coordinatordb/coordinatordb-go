@@ -46,6 +46,8 @@ func TestContractSpec_ErrorCodes(t *testing.T) {
 		6003: 503, // TOO_MANY_QUERIES
 		6004: 503, // TOO_MANY_CONNECTIONS
 		6005: 504, // TIMEOUT_EXCEEDED
+		6008: 503, // ASYNC_INSERT_QUEUE_FULL
+		6009: 504, // ASYNC_INSERT_TIMEOUT
 	}
 	for _, entry := range spec.Codes {
 		code := ErrorCode(entry.Code)
@@ -62,7 +64,7 @@ func TestContractSpec_ErrorCodes(t *testing.T) {
 		if entry.HTTPStatus != wantStatus {
 			t.Fatalf("code %d (%s) http_status=%d, want %d", entry.Code, entry.Name, entry.HTTPStatus, wantStatus)
 		}
-		errObj := &Error{Code: code, Name: entry.Name, HTTPStatus: entry.HTTPStatus}
+		errObj := &ServerError{Code: code, Name: entry.Name, HTTPStatus: entry.HTTPStatus}
 		if got := errObj.IsRetryable(); got != entry.Retryable {
 			t.Fatalf("code %d (%s) IsRetryable()=%v, want %v", entry.Code, entry.Name, got, entry.Retryable)
 		}
@@ -138,6 +140,13 @@ func TestContractSpec_ConformanceVectors(t *testing.T) {
 			ExpectedMessage   string `json:"expected_message"`
 			ExpectedRetryable bool   `json:"expected_retryable"`
 		} `json:"server_errors"`
+		ErrorSubtypes []struct {
+			HTTPStatus      int    `json:"http_status"`
+			Body            string `json:"body"`
+			ExpectedCode    int    `json:"expected_code"`
+			ExpectedName    string `json:"expected_name"`
+			ExpectedSubtype string `json:"expected_subtype"`
+		} `json:"error_subtypes"`
 		ColumnTypes []struct {
 			Raw       string `json:"raw"`
 			BaseType  string `json:"base_type"`
@@ -248,10 +257,80 @@ func TestContractSpec_ConformanceVectors(t *testing.T) {
 	}
 
 	for _, tc := range spec.ServerErrors {
-		e := parseServerError(tc.HTTPStatus, tc.Body)
+		errObj := ParseServerError(tc.HTTPStatus, tc.Body)
+		var e *Error
+		if !errors.As(errObj, &e) {
+			t.Fatalf("ParseServerError(%d, %q) did not unwrap to *Error: %T", tc.HTTPStatus, tc.Body, errObj)
+		}
 		if int(e.Code) != tc.ExpectedCode || e.Name != tc.ExpectedName || e.Message != tc.ExpectedMessage || e.IsRetryable() != tc.ExpectedRetryable {
-			t.Fatalf("parseServerError(%d, %q) = %+v (retryable=%v), want code=%d name=%q msg=%q retryable=%v",
+			t.Fatalf("ParseServerError(%d, %q) = %+v (retryable=%v), want code=%d name=%q msg=%q retryable=%v",
 				tc.HTTPStatus, tc.Body, e, e.IsRetryable(), tc.ExpectedCode, tc.ExpectedName, tc.ExpectedMessage, tc.ExpectedRetryable)
+		}
+	}
+
+	if len(spec.ErrorSubtypes) == 0 {
+		t.Fatal("expected non-empty error_subtypes in spec/conformance.json")
+	}
+	for _, tc := range spec.ErrorSubtypes {
+		errObj := ParseServerError(tc.HTTPStatus, tc.Body)
+		var base *Error
+		if !errors.As(errObj, &base) {
+			t.Fatalf("error_subtypes: ParseServerError(%d, %q) failed errors.As(*Error)", tc.HTTPStatus, tc.Body)
+		}
+		if int(base.Code) != tc.ExpectedCode || base.Name != tc.ExpectedName {
+			t.Fatalf("error_subtypes: code=%d name=%q, want code=%d name=%q", base.Code, base.Name, tc.ExpectedCode, tc.ExpectedName)
+		}
+		if tc.ExpectedCode != 0 && !errors.Is(errObj, ErrorCode(tc.ExpectedCode)) {
+			t.Fatalf("error_subtypes: expected errors.Is(err, %d) to be true", tc.ExpectedCode)
+		}
+		if got := string(base.Subtype()); got != tc.ExpectedSubtype {
+			t.Fatalf("error_subtypes: Subtype()=%q, want %q (status=%d code=%d)", got, tc.ExpectedSubtype, tc.HTTPStatus, tc.ExpectedCode)
+		}
+		if got := string(ErrorSubtypeOf(errObj)); got != tc.ExpectedSubtype {
+			t.Fatalf("error_subtypes: ErrorSubtypeOf()=%q, want %q", got, tc.ExpectedSubtype)
+		}
+		switch ErrorSubtype(tc.ExpectedSubtype) {
+		case ErrorSubtypeAuthentication:
+			var typed *AuthenticationError
+			if !errors.As(errObj, &typed) || !IsAuthenticationError(errObj) {
+				t.Fatalf("expected *AuthenticationError for %d/%d, got %T", tc.HTTPStatus, tc.ExpectedCode, errObj)
+			}
+		case ErrorSubtypePermission:
+			var typed *PermissionError
+			if !errors.As(errObj, &typed) || !IsPermissionError(errObj) {
+				t.Fatalf("expected *PermissionError for %d/%d, got %T", tc.HTTPStatus, tc.ExpectedCode, errObj)
+			}
+		case ErrorSubtypeTransactionConflict:
+			var typed *TransactionConflictError
+			if !errors.As(errObj, &typed) || !IsTransactionConflictError(errObj) {
+				t.Fatalf("expected *TransactionConflictError for %d/%d, got %T", tc.HTTPStatus, tc.ExpectedCode, errObj)
+			}
+		case ErrorSubtypeConstraintViolation:
+			var typed *ConstraintViolationError
+			if !errors.As(errObj, &typed) || !IsConstraintViolationError(errObj) {
+				t.Fatalf("expected *ConstraintViolationError for %d/%d, got %T", tc.HTTPStatus, tc.ExpectedCode, errObj)
+			}
+		case ErrorSubtypeRateLimit:
+			var typed *RateLimitError
+			if !errors.As(errObj, &typed) || !IsRateLimitError(errObj) {
+				t.Fatalf("expected *RateLimitError for %d/%d, got %T", tc.HTTPStatus, tc.ExpectedCode, errObj)
+			}
+		case ErrorSubtypeClusterFailover:
+			var typed *ClusterFailoverError
+			if !errors.As(errObj, &typed) || !IsClusterFailoverError(errObj) {
+				t.Fatalf("expected *ClusterFailoverError for %d/%d, got %T", tc.HTTPStatus, tc.ExpectedCode, errObj)
+			}
+		case ErrorSubtypeSQL:
+			var typed *SQLError
+			if !errors.As(errObj, &typed) || !IsSQLError(errObj) {
+				t.Fatalf("expected *SQLError for %d/%d, got %T", tc.HTTPStatus, tc.ExpectedCode, errObj)
+			}
+		case ErrorSubtypeCoordinator:
+			if _, ok := errObj.(*ServerError); !ok {
+				t.Fatalf("expected base *ServerError for coordinator subtype %d/%d, got %T", tc.HTTPStatus, tc.ExpectedCode, errObj)
+			}
+		default:
+			t.Fatalf("unknown expected_subtype %q", tc.ExpectedSubtype)
 		}
 	}
 
@@ -306,8 +385,8 @@ func TestContractSpec_ConformanceVectors(t *testing.T) {
 	}
 
 	for _, tc := range spec.QuoteIdentifier {
-		if got := quoteIdentifier(tc.Raw); got != tc.Expected {
-			t.Fatalf("quoteIdentifier(%q) = %q, want %q", tc.Raw, got, tc.Expected)
+		if got := QuoteIdentifier(tc.Raw); got != tc.Expected {
+			t.Fatalf("QuoteIdentifier(%q) = %q, want %q", tc.Raw, got, tc.Expected)
 		}
 	}
 
@@ -361,18 +440,20 @@ func (m mockExecTransport) Ping(context.Context) (PingResult, error) {
 func (m mockExecTransport) Execute(context.Context, *ExecuteRequest) (*ExecuteResponse, error) {
 	return &ExecuteResponse{Body: failingReadCloser{err: m.err}, StatusCode: 200}, nil
 }
-func (m mockExecTransport) Insert(context.Context, *InsertRequest) error { return nil }
-func (m mockExecTransport) CloseSession(context.Context, string) error   { return nil }
-func (m mockExecTransport) Close() error                                 { return nil }
+func (m mockExecTransport) Insert(context.Context, *InsertRequest) (*InsertResponse, error) {
+	return &InsertResponse{StatusCode: 200}, nil
+}
+func (m mockExecTransport) CloseSession(context.Context, string) error { return nil }
+func (m mockExecTransport) Close() error                               { return nil }
 
 func TestClientExec_PropagatesMidStreamError(t *testing.T) {
 	wantErr := io.ErrUnexpectedEOF
-	c, err := Open(&Options{Transport: mockExecTransport{err: wantErr}})
+	c, err := NewClient(&Options{Transport: mockExecTransport{err: wantErr}})
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("NewClient: %v", err)
 	}
 	defer func() { _ = c.Close() }()
-	if err := c.Exec(context.Background(), "SELECT 1"); !errors.Is(err, wantErr) {
+	if _, err := c.Exec(context.Background(), "SELECT 1"); !errors.Is(err, wantErr) {
 		t.Fatalf("Exec mid-stream error = %v, want %v", err, wantErr)
 	}
 }

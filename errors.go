@@ -1,35 +1,189 @@
 package coordinatordb
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
 )
 
+// ErrorSubtype classifies every CoordinatorDB error deterministically into a
+// high-level subtype matching spec/CLIENT_CONTRACT.md Section 9.5 and
+// spec/conformance.json::error_subtypes.
+type ErrorSubtype string
+
+const (
+	ErrorSubtypeAuthentication      ErrorSubtype = "authentication"
+	ErrorSubtypePermission          ErrorSubtype = "permission"
+	ErrorSubtypeTransactionConflict ErrorSubtype = "transaction_conflict"
+	ErrorSubtypeConstraintViolation ErrorSubtype = "constraint_violation"
+	ErrorSubtypeRateLimit           ErrorSubtype = "rate_limit"
+	ErrorSubtypeClusterFailover     ErrorSubtype = "cluster_failover"
+	ErrorSubtypeSQL                 ErrorSubtype = "sql"
+	ErrorSubtypeCoordinator         ErrorSubtype = "coordinator"
+	ErrorSubtypeConnection          ErrorSubtype = "connection"
+	ErrorSubtypeClient              ErrorSubtype = "client"
+)
+
+// ClientError represents a client-side lifecycle, configuration, or cursor
+// contract error (such as NO_ROWS, TOO_MANY_ROWS, CLOSED, INVALID_CONFIG, or
+// SESSION_BUSY).
+type ClientError struct {
+	// Code is a stable machine-readable client error identifier.
+	Code string
+
+	// Message describes the client-side failure.
+	Message string
+
+	// Cause holds the underlying error, if any.
+	Cause error
+}
+
+// Error implements the error interface.
+func (e *ClientError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	if e.Cause != nil {
+		return fmt.Sprintf("coordinatordb: %s: %v", e.Message, e.Cause)
+	}
+	return "coordinatordb: " + e.Message
+}
+
+// Unwrap returns the underlying cause, if any.
+func (e *ClientError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+// Subtype returns [ErrorSubtypeClient].
+func (e *ClientError) Subtype() ErrorSubtype {
+	return ErrorSubtypeClient
+}
+
+// Is implements [errors.Is] matching against another [*ClientError] with the
+// same non-empty Code.
+func (e *ClientError) Is(target error) bool {
+	if e == nil || target == nil {
+		return false
+	}
+	if other, ok := target.(*ClientError); ok {
+		return e == other || (e.Code != "" && e.Code == other.Code)
+	}
+	return false
+}
+
 // Sentinel errors returned by the client and query helpers.
 var (
-	// ErrNoRows is returned by [QueryOne] and [CollectOneRow] when a query
-	// produces zero rows.
-	ErrNoRows = errors.New("coordinatordb: no rows in result set")
+	// ErrNoRows is returned by [One], [Scalar], [QueryResult.OneMap], and
+	// [QueryResult.Scalar] when a query produces zero rows.
+	ErrNoRows error = &ClientError{Code: "NO_ROWS", Message: "no rows in result set"}
 
-	// ErrTooManyRows is returned by [QueryOne] and [CollectOneRow] when a query
-	// produces more than one row and single-row strictness is expected.
-	ErrTooManyRows = errors.New("coordinatordb: query returned more than one row")
+	// ErrTooManyRows is returned by [One], [Scalar], [QueryResult.OneMap], and
+	// [QueryResult.Scalar] when a query produces more than one row and
+	// single-row strictness is expected.
+	ErrTooManyRows error = &ClientError{Code: "TOO_MANY_ROWS", Message: "query returned more than one row"}
 
 	// ErrClosed is returned when an operation is attempted on a closed [Client],
-	// [Rows], [Batch], or [Tx].
-	ErrClosed = errors.New("coordinatordb: resource is closed")
+	// [QueryResult], [ExportResult], [Rows], [Batch], [Session], or [Tx].
+	ErrClosed error = &ClientError{Code: "CLOSED", Message: "resource is closed"}
 
-	// ErrInvalidConfig is returned when [Options] or a DSN string is malformed.
-	ErrInvalidConfig = errors.New("coordinatordb: invalid configuration")
+	// ErrInvalidConfig is returned when [Options], a DSN string, or an API
+	// argument is malformed or unsupported.
+	ErrInvalidConfig error = &ClientError{Code: "INVALID_CONFIG", Message: "invalid configuration"}
 
 	// ErrSessionBusy is returned when a statement is issued on a stateful
-	// [*Session] or [*Tx] while an earlier streaming [*Rows] cursor on the same
-	// session has not been closed yet.
-	ErrSessionBusy = errors.New("coordinatordb: session has an open streaming query; close Rows before executing another statement")
+	// [*Session] or [*Tx] while an earlier streaming [*QueryResult] or
+	// [*ExportResult] on the same session has not been closed yet.
+	ErrSessionBusy error = &ClientError{Code: "SESSION_BUSY", Message: "session has an open streaming query; close QueryResult before executing another statement"}
 )
+
+// ConnectionError represents a transport, DNS, TCP/TLS dial, socket timeout,
+// or mid-stream I/O error communicating with CoordinatorDB.
+type ConnectionError struct {
+	// Endpoint is the CoordinatorDB base URL targeted when the failure occurred.
+	Endpoint string
+
+	// Op describes the failing operation (e.g. "ping", "execute", "insert", "close_session").
+	Op string
+
+	// Message describes the transport failure.
+	Message string
+
+	// DialFailed is true when TCP dialing or DNS resolution failed before any
+	// request bytes were sent to the server (safe to fail over writes).
+	DialFailed bool
+
+	// TimedOut is true when the failure was caused by a timeout or deadline.
+	TimedOut bool
+
+	// Cause is the underlying transport or I/O error.
+	Cause error
+}
+
+// Error implements the error interface.
+func (e *ConnectionError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	if e.Message != "" && e.Cause != nil {
+		return fmt.Sprintf("coordinatordb: %s: %v", e.Message, e.Cause)
+	}
+	if e.Message != "" {
+		return "coordinatordb: " + e.Message
+	}
+	if e.Cause != nil {
+		return "coordinatordb: connection error: " + e.Cause.Error()
+	}
+	return "coordinatordb: connection error"
+}
+
+// Unwrap returns the underlying transport or I/O error.
+func (e *ConnectionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
+// Subtype returns [ErrorSubtypeConnection].
+func (e *ConnectionError) Subtype() ErrorSubtype {
+	return ErrorSubtypeConnection
+}
+
+func newConnectionError(endpoint, op, msg string, cause error) *ConnectionError {
+	dialFailed := false
+	var opErr *net.OpError
+	if errors.As(cause, &opErr) && opErr.Op == "dial" {
+		dialFailed = true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(cause, &dnsErr) {
+		dialFailed = true
+	}
+
+	timedOut := errors.Is(cause, context.DeadlineExceeded)
+	if !timedOut {
+		var netErr net.Error
+		if errors.As(cause, &netErr) && netErr.Timeout() {
+			timedOut = true
+		}
+	}
+
+	return &ConnectionError{
+		Endpoint:   endpoint,
+		Op:         op,
+		Message:    msg,
+		DialFailed: dialFailed,
+		TimedOut:   timedOut,
+		Cause:      cause,
+	}
+}
 
 // ErrorCode is a stable numeric CoordinatorDB engine error code as documented
 // at https://coordinatordb.com/docs/operations/error-codes.
@@ -43,7 +197,7 @@ var (
 //   - 6000–6999: Resource limit, timeout, and cancellation errors
 type ErrorCode int
 
-// Complete registry of stable CoordinatorDB engine error codes.
+// Complete registry of all 147 stable CoordinatorDB engine error codes.
 const (
 	// SQL Errors (1000–1999)
 	ErrCodeSQLError                       ErrorCode = 1000
@@ -201,17 +355,26 @@ const (
 	ErrCodeTimeoutExceeded           ErrorCode = 6005
 	ErrCodeTooManyRetriesFetchParts  ErrorCode = 6006
 	ErrCodeQueryWasCancelled         ErrorCode = 6007
+	ErrCodeAsyncInsertQueueFull      ErrorCode = 6008
+	ErrCodeAsyncInsertTimeout        ErrorCode = 6009
 )
 
-// Error represents a structured error returned by a CoordinatorDB server.
+// ServerError represents a structured error returned by a CoordinatorDB server.
 //
-// Use [errors.As] or [IsErrorCode] to inspect engine error codes reliably:
+// Typed server error wrappers ([AuthenticationError], [PermissionError],
+// [TransactionConflictError], [ConstraintViolationError], [RateLimitError],
+// [ClusterFailoverError], and [SQLError]) embed and unwrap to [*ServerError]
+// (aliased as [*Error]), so both typed [errors.As] checks and [errors.Is]
+// checks against [ErrorCode] constants work seamlessly:
 //
-//	var cdbErr *coordinatordb.Error
-//	if errors.As(err, &cdbErr) && cdbErr.Is(coordinatordb.ErrCodeTooManyParts) {
-//		// back off and batch larger writes
+//	var rlErr *coordinatordb.RateLimitError
+//	if errors.As(err, &rlErr) {
+//		// handle rate limit / backpressure
 //	}
-type Error struct {
+//	if errors.Is(err, coordinatordb.ErrCodeTooManyParts) {
+//		// match specific engine error code
+//	}
+type ServerError struct {
 	// Code is the stable CoordinatorDB numeric error code (0 if not parsed).
 	Code ErrorCode
 
@@ -230,6 +393,96 @@ type Error struct {
 	// InTransaction reports the server's X-CoordinatorDB-In-Transaction header
 	// value on stateful HTTP session responses (nil for stateless requests).
 	InTransaction *bool
+}
+
+// Error is an alias for [ServerError]. Both [*Error] and [*ServerError] refer
+// to the same underlying type and can be used interchangeably with [errors.As].
+type Error = ServerError
+
+// AuthenticationError is returned for authentication failures
+// ([ErrCodeAuthenticationRequired] 5007, [ErrCodeAuthenticationFailed] 5008, or HTTP 401).
+type AuthenticationError struct{ *ServerError }
+
+// Unwrap returns the underlying [*ServerError] (aka [*Error]).
+func (e *AuthenticationError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.ServerError
+}
+
+// PermissionError is returned for authorization and read-only violations
+// ([ErrCodeReadOnly] 1017, [ErrCodeAccessDenied] 1106, or HTTP 403).
+type PermissionError struct{ *ServerError }
+
+// Unwrap returns the underlying [*ServerError] (aka [*Error]).
+func (e *PermissionError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.ServerError
+}
+
+// TransactionConflictError is returned for MVCC snapshot write conflicts
+// ([ErrCodeTransactionConflict] 1110 or HTTP 409). Retry the entire transaction
+// from BEGIN (or configure [WithTxRetries]).
+type TransactionConflictError struct{ *ServerError }
+
+// Unwrap returns the underlying [*ServerError] (aka [*Error]).
+func (e *TransactionConflictError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.ServerError
+}
+
+// ConstraintViolationError is returned for integrity constraint violations
+// (codes 4000–4999, including UNIQUE, CHECK, and FOREIGN KEY violations).
+type ConstraintViolationError struct{ *ServerError }
+
+// Unwrap returns the underlying [*ServerError] (aka [*Error]).
+func (e *ConstraintViolationError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.ServerError
+}
+
+// RateLimitError is returned for backpressure, resource limits, and timeouts
+// ([ErrCodeTooManyParts] 1091, codes 6000–6999, or HTTP 503/504).
+type RateLimitError struct{ *ServerError }
+
+// Unwrap returns the underlying [*ServerError] (aka [*Error]).
+func (e *RateLimitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.ServerError
+}
+
+// ClusterFailoverError is returned during metastore elections or shard failover
+// ([ErrCodeNoMetastoreQuorum] 5009, [ErrCodeNotMetastoreLeader] 5010,
+// [ErrCodeShardFailoverInProgress] 5011).
+type ClusterFailoverError struct{ *ServerError }
+
+// Unwrap returns the underlying [*ServerError] (aka [*Error]).
+func (e *ClusterFailoverError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.ServerError
+}
+
+// SQLError is returned for SQL syntax, schema, type, or execution errors
+// (remaining codes in 1000–1999).
+type SQLError struct{ *ServerError }
+
+// Unwrap returns the underlying [*ServerError] (aka [*Error]).
+func (e *SQLError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.ServerError
 }
 
 // ErrorCategory identifies the broad class of a CoordinatorDB [ErrorCode]
@@ -273,7 +526,7 @@ func (c ErrorCode) Name() string {
 }
 
 // Error implements the error interface.
-func (e *Error) Error() string {
+func (e *ServerError) Error() string {
 	if e == nil {
 		return "<nil>"
 	}
@@ -292,6 +545,50 @@ func (e *Error) Error() string {
 	return "coordinatordb: unknown error"
 }
 
+// Subtype classifies this server error into its canonical [ErrorSubtype] using
+// the strict precedence rules in spec/CLIENT_CONTRACT.md Section 9.5.
+func (e *ServerError) Subtype() ErrorSubtype {
+	if e == nil {
+		return ErrorSubtypeCoordinator
+	}
+	return ClassifyErrorSubtype(e.Code, e.HTTPStatus)
+}
+
+// ClassifyErrorSubtype deterministically classifies a CoordinatorDB server error
+// code and HTTP status code into an [ErrorSubtype] according to Section 9.5.
+func ClassifyErrorSubtype(code ErrorCode, httpStatus int) ErrorSubtype {
+	// 1. authentication
+	if code == ErrCodeAuthenticationRequired || code == ErrCodeAuthenticationFailed || httpStatus == 401 {
+		return ErrorSubtypeAuthentication
+	}
+	// 2. permission
+	if code == ErrCodeReadOnly || code == ErrCodeAccessDenied || httpStatus == 403 {
+		return ErrorSubtypePermission
+	}
+	// 3. transaction_conflict
+	if code == ErrCodeTransactionConflict || httpStatus == 409 {
+		return ErrorSubtypeTransactionConflict
+	}
+	// 4. constraint_violation
+	if code >= 4000 && code <= 4999 {
+		return ErrorSubtypeConstraintViolation
+	}
+	// 5. rate_limit
+	if code == ErrCodeTooManyParts || (code >= 6000 && code <= 6999) || httpStatus == 503 || httpStatus == 504 {
+		return ErrorSubtypeRateLimit
+	}
+	// 6. cluster_failover
+	if code == ErrCodeNoMetastoreQuorum || code == ErrCodeNotMetastoreLeader || code == ErrCodeShardFailoverInProgress {
+		return ErrorSubtypeClusterFailover
+	}
+	// 7. sql
+	if code >= 1000 && code <= 1999 {
+		return ErrorSubtypeSQL
+	}
+	// 8. coordinator (default server error)
+	return ErrorSubtypeCoordinator
+}
+
 // Error implements the error interface so [ErrorCode] constants can be matched
 // directly with [errors.Is]:
 //
@@ -303,60 +600,151 @@ func (c ErrorCode) Error() string {
 	return fmt.Sprintf("coordinatordb: error code %d", int(c))
 }
 
-// Is implements [errors.Is] matching against an [ErrorCode] or another [*Error]
-// with the same non-zero code.
-func (e *Error) Is(target error) bool {
+// Is implements [errors.Is] matching against an [ErrorCode] or another
+// [*ServerError] with the same non-zero code.
+func (e *ServerError) Is(target error) bool {
 	if e == nil || target == nil {
 		return false
 	}
 	if code, ok := target.(ErrorCode); ok {
 		return e.Code == code
 	}
-	if other, ok := target.(*Error); ok {
+	if other, ok := target.(*ServerError); ok {
 		return e.Code != 0 && e.Code == other.Code
 	}
 	return false
 }
 
 // HasCode reports whether this error has the given [ErrorCode].
-func (e *Error) HasCode(code ErrorCode) bool {
+func (e *ServerError) HasCode(code ErrorCode) bool {
 	return e != nil && e.Code == code
 }
 
 // IsRetryable reports whether the error is transient and typically safe to retry
 // (for example, MVCC transaction conflicts, rate limits, leader elections, or timeouts).
-func (e *Error) IsRetryable() bool {
+func (e *ServerError) IsRetryable() bool {
 	if e == nil {
 		return false
 	}
-	switch e.Code {
-	case ErrCodeTransactionConflict,
-		ErrCodeConcurrentDDL,
-		ErrCodeTooManyParts,
-		ErrCodeTooManyQueries,
-		ErrCodeTooManyConnections,
-		ErrCodeTimeoutExceeded,
-		ErrCodeNoMetastoreQuorum,
-		ErrCodeNotMetastoreLeader,
-		ErrCodeShardFailoverInProgress:
-		return true
+	if e.Code != 0 {
+		switch e.Code {
+		case ErrCodeTransactionConflict,
+			ErrCodeConcurrentDDL,
+			ErrCodeTooManyParts,
+			ErrCodeTooManyQueries,
+			ErrCodeTooManyConnections,
+			ErrCodeTimeoutExceeded,
+			ErrCodeNoMetastoreQuorum,
+			ErrCodeNotMetastoreLeader,
+			ErrCodeShardFailoverInProgress:
+			return true
+		default:
+			return false
+		}
 	}
 	return e.HTTPStatus == 503 || e.HTTPStatus == 504 || e.HTTPStatus == 409
 }
 
 // IsErrorCode reports whether err (or any error in its chain) is a CoordinatorDB
-// [*Error] with the given [ErrorCode].
+// [*ServerError] with the given [ErrorCode].
 func IsErrorCode(err error, code ErrorCode) bool {
-	var cdbErr *Error
+	var cdbErr *ServerError
 	return errors.As(err, &cdbErr) && cdbErr.Code == code
+}
+
+// ErrorSubtypeOf returns the canonical [ErrorSubtype] for err, or "" if err is nil.
+func ErrorSubtypeOf(err error) ErrorSubtype {
+	if err == nil {
+		return ""
+	}
+	var srvErr *ServerError
+	if errors.As(err, &srvErr) {
+		return srvErr.Subtype()
+	}
+	var connErr *ConnectionError
+	if errors.As(err, &connErr) {
+		return ErrorSubtypeConnection
+	}
+	var cliErr *ClientError
+	if errors.As(err, &cliErr) {
+		return ErrorSubtypeClient
+	}
+	return ErrorSubtypeCoordinator
+}
+
+// IsAuthenticationError reports whether err is an [*AuthenticationError].
+func IsAuthenticationError(err error) bool {
+	var target *AuthenticationError
+	return errors.As(err, &target)
+}
+
+// IsPermissionError reports whether err is a [*PermissionError].
+func IsPermissionError(err error) bool {
+	var target *PermissionError
+	return errors.As(err, &target)
+}
+
+// IsTransactionConflictError reports whether err is a [*TransactionConflictError].
+func IsTransactionConflictError(err error) bool {
+	var target *TransactionConflictError
+	return errors.As(err, &target)
+}
+
+// IsConstraintViolationError reports whether err is a [*ConstraintViolationError].
+func IsConstraintViolationError(err error) bool {
+	var target *ConstraintViolationError
+	return errors.As(err, &target)
+}
+
+// IsRateLimitError reports whether err is a [*RateLimitError].
+func IsRateLimitError(err error) bool {
+	var target *RateLimitError
+	return errors.As(err, &target)
+}
+
+// IsClusterFailoverError reports whether err is a [*ClusterFailoverError].
+func IsClusterFailoverError(err error) bool {
+	var target *ClusterFailoverError
+	return errors.As(err, &target)
+}
+
+// IsSQLError reports whether err is a [*SQLError].
+func IsSQLError(err error) bool {
+	var target *SQLError
+	return errors.As(err, &target)
+}
+
+// IsConnectionError reports whether err is a [*ConnectionError].
+func IsConnectionError(err error) bool {
+	var target *ConnectionError
+	return errors.As(err, &target)
+}
+
+// IsClientError reports whether err is a [*ClientError].
+func IsClientError(err error) bool {
+	var target *ClientError
+	return errors.As(err, &target)
 }
 
 var engineErrorPattern = regexp.MustCompile(`(?s)CoordinatorDB::Exception\s+\[code=(\d+)\s+name=([A-Z0-9_]+)\]:\s*(.*)`)
 
-// parseServerError parses a CoordinatorDB HTTP error response into a structured *Error.
-func parseServerError(statusCode int, body string) *Error {
+// ParseServerError parses a CoordinatorDB HTTP error response into the exact
+// typed server error matching spec/CLIENT_CONTRACT.md Section 9.5 and
+// spec/conformance.json::error_subtypes.
+//
+// The returned error always supports [errors.As] into both its specific subtype
+// (e.g. [*AuthenticationError], [*PermissionError], [*TransactionConflictError],
+// [*ConstraintViolationError], [*RateLimitError], [*ClusterFailoverError],
+// [*SQLError]) and the base [*Error] / [*ServerError], as well as [errors.Is]
+// matching against [ErrorCode] constants.
+func ParseServerError(statusCode int, body string) error {
+	base := parseBaseServerError(statusCode, body)
+	return wrapTypedServerError(base)
+}
+
+func parseBaseServerError(statusCode int, body string) *ServerError {
 	trimmed := strings.TrimSpace(body)
-	err := &Error{
+	err := &ServerError{
 		HTTPStatus: statusCode,
 		Raw:        trimmed,
 		Message:    trimmed,
@@ -372,6 +760,49 @@ func parseServerError(statusCode int, body string) *Error {
 		err.Message = fmt.Sprintf("HTTP status %d", statusCode)
 	}
 	return err
+}
+
+func wrapTypedServerError(base *ServerError) error {
+	if base == nil {
+		return nil
+	}
+	switch base.Subtype() {
+	case ErrorSubtypeAuthentication:
+		return &AuthenticationError{ServerError: base}
+	case ErrorSubtypePermission:
+		return &PermissionError{ServerError: base}
+	case ErrorSubtypeTransactionConflict:
+		return &TransactionConflictError{ServerError: base}
+	case ErrorSubtypeConstraintViolation:
+		return &ConstraintViolationError{ServerError: base}
+	case ErrorSubtypeRateLimit:
+		return &RateLimitError{ServerError: base}
+	case ErrorSubtypeClusterFailover:
+		return &ClusterFailoverError{ServerError: base}
+	case ErrorSubtypeSQL:
+		return &SQLError{ServerError: base}
+	default:
+		return base
+	}
+}
+
+func newReadOnlyError(msg string) error {
+	return wrapTypedServerError(&ServerError{
+		Code:       ErrCodeReadOnly,
+		Name:       "READ_ONLY",
+		Message:    msg,
+		HTTPStatus: 403,
+	})
+}
+
+func setErrorInTransaction(err error, inTx *bool) {
+	if err == nil || inTx == nil {
+		return
+	}
+	var srvErr *ServerError
+	if errors.As(err, &srvErr) {
+		srvErr.InTransaction = inTx
+	}
 }
 
 var errorCodeNames = map[ErrorCode]string{
@@ -520,4 +951,6 @@ var errorCodeNames = map[ErrorCode]string{
 	6005: "TIMEOUT_EXCEEDED",
 	6006: "TOO_MANY_RETRIES_TO_FETCH_PARTS",
 	6007: "QUERY_WAS_CANCELLED",
+	6008: "ASYNC_INSERT_QUEUE_FULL",
+	6009: "ASYNC_INSERT_TIMEOUT",
 }

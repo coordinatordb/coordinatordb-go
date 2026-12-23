@@ -1,24 +1,19 @@
 package coordinatordb
 
 import (
-	"context"
+	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 )
 
-// Querier is implemented by [*Client], [*Session], and [*Tx], allowing generic
-// helpers such as [QueryAll] and [QueryOne] to work seamlessly both outside and
-// inside stateful HTTP sessions and MVCC transactions.
-type Querier interface {
-	Query(ctx context.Context, query string, opts ...QueryOption) (*Rows, error)
-}
-
-// RowFunc converts the current row of [*Rows] into a value of type T.
-type RowFunc[T any] func(rows *Rows) (T, error)
+// RowFunc converts the current row of [*QueryResult] into a value of type T.
+type RowFunc[T any] func(res *QueryResult) (T, error)
 
 // RowTo scans a single-column query row into a value of type T.
-func RowTo[T any](rows *Rows) (T, error) {
+func RowTo[T any](res *QueryResult) (T, error) {
 	var v T
-	if err := rows.Scan(&v); err != nil {
+	if err := res.Scan(&v); err != nil {
 		return v, err
 	}
 	return v, nil
@@ -26,9 +21,9 @@ func RowTo[T any](rows *Rows) (T, error) {
 
 // RowToStructByName scans the current row into a struct of type T by matching
 // column names against `cdb:"..."` / `db:"..."` struct tags or field names.
-func RowToStructByName[T any](rows *Rows) (T, error) {
+func RowToStructByName[T any](res *QueryResult) (T, error) {
 	var v T
-	if err := rows.ScanStruct(&v); err != nil {
+	if err := res.ScanStruct(&v); err != nil {
 		return v, err
 	}
 	return v, nil
@@ -36,94 +31,226 @@ func RowToStructByName[T any](rows *Rows) (T, error) {
 
 // RowToStructByPos scans the current row into a struct of type T in positional
 // field declaration order.
-func RowToStructByPos[T any](rows *Rows) (T, error) {
+func RowToStructByPos[T any](res *QueryResult) (T, error) {
 	var v T
-	if err := rows.ScanStructByPos(&v); err != nil {
+	if err := res.ScanStructByPos(&v); err != nil {
 		return v, err
 	}
 	return v, nil
 }
 
 // RowToMap scans the current row into a map[string]any keyed by column name.
-func RowToMap(rows *Rows) (map[string]any, error) {
-	return rows.Map()
+func RowToMap(res *QueryResult) (map[string]any, error) {
+	return res.Map()
 }
 
-// CollectRows iterates through all remaining rows, converts each via fn, and
-// always closes rows before returning.
-func CollectRows[T any](rows *Rows, fn RowFunc[T]) ([]T, error) {
-	defer rows.Close()
+// CollectRows iterates through all remaining rows of res, converts each via fn,
+// and always closes res before returning.
+func CollectRows[T any](res *QueryResult, fn RowFunc[T]) ([]T, error) {
+	if res == nil || res.rows == nil {
+		return nil, ErrClosed
+	}
+	defer res.Close()
 	out := make([]T, 0)
-	for rows.Next() {
-		item, err := fn(rows)
+	for res.Next() {
+		item, err := fn(res)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, item)
 	}
-	if err := rows.Err(); err != nil {
+	if err := res.Err(); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// CollectOneRow expects exactly one row from rows, converts it via fn, and
-// closes rows. Returns [ErrNoRows] if zero rows are returned or [ErrTooManyRows]
+// CollectOneRow expects exactly one row from res, converts it via fn, and
+// closes res. Returns [ErrNoRows] if zero rows are returned or [ErrTooManyRows]
 // if more than one row is returned.
-func CollectOneRow[T any](rows *Rows, fn RowFunc[T]) (T, error) {
-	defer rows.Close()
+func CollectOneRow[T any](res *QueryResult, fn RowFunc[T]) (T, error) {
 	var zero T
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
+	if res == nil || res.rows == nil {
+		return zero, ErrClosed
+	}
+	defer res.Close()
+	if !res.Next() {
+		if err := res.Err(); err != nil {
 			return zero, err
 		}
 		return zero, ErrNoRows
 	}
-	val, err := fn(rows)
+	val, err := fn(res)
 	if err != nil {
 		return zero, err
 	}
-	if rows.Next() {
+	if res.Next() {
 		return zero, ErrTooManyRows
 	}
-	if err := rows.Err(); err != nil {
+	if err := res.Err(); err != nil {
 		return zero, err
 	}
 	return val, nil
 }
 
-// QueryAll executes query on q ([*Client], [*Session], or [*Tx]) and scans
-// every returned row into a strongly-typed slice []T.
+// All materializes all remaining rows of res into a strongly-typed slice []T
+// and closes res.
 //
 // If T is a Go struct (other than scalar value types such as [time.Time],
 // [Decimal], [BigInt], [Date], [Null], or any [database/sql.Scanner]), columns
-// are matched by `cdb:"..."` / `db:"..."` tags or field names. Otherwise, T is
-// scanned from a single-column result.
-func QueryAll[T any](ctx context.Context, q Querier, query string, opts ...QueryOption) ([]T, error) {
-	rows, err := q.Query(ctx, query, opts...)
+// are matched by `cdb:"..."` / `db:"..."` tags or field names. If T is
+// map[string]any and the result has multiple columns (or a non-JSON/Map single
+// column), each row is decoded via [QueryResult.Map]. Otherwise T is scanned
+// from a single-column result.
+func All[T any](res *QueryResult) ([]T, error) {
+	if res == nil || res.rows == nil {
+		return nil, ErrClosed
+	}
+	return CollectRows(res, defaultRowFunc[T](res))
+}
+
+// One expects exactly one row from res, scans it into T, and closes res.
+// Returns [ErrNoRows] if zero rows are returned or [ErrTooManyRows] if more
+// than one row is returned.
+func One[T any](res *QueryResult) (T, error) {
+	var zero T
+	if res == nil || res.rows == nil {
+		return zero, ErrClosed
+	}
+	return CollectOneRow(res, defaultRowFunc[T](res))
+}
+
+// First returns the first row of res scanned into T as (val, true, nil), or
+// (zero, false, nil) if res produced zero rows, closing res in all cases.
+func First[T any](res *QueryResult) (T, bool, error) {
+	var zero T
+	if res == nil || res.rows == nil {
+		return zero, false, ErrClosed
+	}
+	defer res.Close()
+	fn := defaultRowFunc[T](res)
+	if !res.Next() {
+		if err := res.Err(); err != nil {
+			return zero, false, err
+		}
+		return zero, false, nil
+	}
+	val, err := fn(res)
+	if err != nil {
+		return zero, false, err
+	}
+	return val, true, nil
+}
+
+// Scalar scans column 0 of the single row of res into T and closes res.
+// Returns [ErrNoRows] if zero rows are returned or [ErrTooManyRows] if more
+// than one row is returned.
+func Scalar[T any](res *QueryResult) (T, error) {
+	var zero T
+	if res == nil || res.rows == nil {
+		return zero, ErrClosed
+	}
+	defer res.Close()
+	if !res.rows.Next() {
+		if err := res.rows.Err(); err != nil {
+			return zero, err
+		}
+		return zero, ErrNoRows
+	}
+	if len(res.rows.colTypes) == 0 {
+		return zero, errors.New("coordinatordb: Scalar called on result with 0 columns")
+	}
+	var val T
+	if err := scanCellOpts(&val, res.rows.cells[0], res.rows.colTypes[0], res.rows.rawStrings); err != nil {
+		return zero, fmt.Errorf("coordinatordb: scan scalar column 0 (%q, %s): %w", res.rows.columns[0], res.rows.colTypes[0].DatabaseType, err)
+	}
+	if res.rows.Next() {
+		return zero, ErrTooManyRows
+	}
+	if err := res.rows.Err(); err != nil {
+		return zero, err
+	}
+	return val, nil
+}
+
+// Column collects all values of a single column across all remaining rows of
+// res into []T and closes res. col may be either a 0-based integer index (int)
+// or a column name (string).
+func Column[T any](res *QueryResult, col any) ([]T, error) {
+	if res == nil || res.rows == nil {
+		return nil, ErrClosed
+	}
+	defer res.Close()
+
+	idx, err := resolveColumnIndex(res.rows.columns, col)
 	if err != nil {
 		return nil, err
 	}
-	return CollectRows(rows, defaultRowFunc[T]())
-}
 
-// QueryOne executes query on q ([*Client], [*Session], or [*Tx]) and scans
-// exactly one row into T.
-//
-// Returns [ErrNoRows] if the query returns zero rows, or [ErrTooManyRows] if
-// the query returns more than one row.
-func QueryOne[T any](ctx context.Context, q Querier, query string, opts ...QueryOption) (T, error) {
-	var zero T
-	rows, err := q.Query(ctx, query, opts...)
-	if err != nil {
-		return zero, err
+	out := make([]T, 0)
+	for res.rows.Next() {
+		var val T
+		if err := scanCellOpts(&val, res.rows.cells[idx], res.rows.colTypes[idx], res.rows.rawStrings); err != nil {
+			return nil, fmt.Errorf("coordinatordb: scan column %d (%q, %s): %w", idx, res.rows.columns[idx], res.rows.colTypes[idx].DatabaseType, err)
+		}
+		out = append(out, val)
 	}
-	return CollectOneRow(rows, defaultRowFunc[T]())
+	if err := res.rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func defaultRowFunc[T any]() RowFunc[T] {
+func resolveColumnIndex(columns []string, col any) (int, error) {
+	switch c := col.(type) {
+	case int:
+		if c < 0 || c >= len(columns) {
+			return -1, fmt.Errorf("%w: column index %d out of range (0..%d)", ErrInvalidConfig, c, len(columns)-1)
+		}
+		return c, nil
+	case int32:
+		return resolveColumnIndex(columns, int(c))
+	case int64:
+		return resolveColumnIndex(columns, int(c))
+	case uint:
+		return resolveColumnIndex(columns, int(c))
+	case string:
+		for i, name := range columns {
+			if name == c {
+				return i, nil
+			}
+		}
+		for i, name := range columns {
+			if strings.EqualFold(name, c) {
+				return i, nil
+			}
+		}
+		return -1, fmt.Errorf("%w: unknown column %q", ErrInvalidConfig, c)
+	default:
+		return -1, fmt.Errorf("%w: Column selector must be string or int, got %T", ErrInvalidConfig, col)
+	}
+}
+
+var typeMapStringAny = reflect.TypeOf(map[string]any(nil))
+
+func defaultRowFunc[T any](res *QueryResult) RowFunc[T] {
 	var zero T
 	t := reflect.TypeOf(zero)
+	if t == typeMapStringAny {
+		if res != nil && res.rows != nil && len(res.rows.colTypes) == 1 {
+			bt := res.rows.colTypes[0].BaseType
+			if strings.EqualFold(bt, "JSON") || strings.EqualFold(bt, "Map") {
+				return RowTo[T]
+			}
+		}
+		return func(r *QueryResult) (T, error) {
+			m, err := r.Map()
+			if err != nil {
+				return zero, err
+			}
+			return any(m).(T), nil
+		}
+	}
 	if t != nil && t.Kind() == reflect.Struct && !isScalarStructType(t) {
 		return RowToStructByName[T]
 	}

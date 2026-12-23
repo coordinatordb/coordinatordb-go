@@ -1,9 +1,10 @@
 package coordinatordb
 
-// Format identifies one of CoordinatorDB's 22 built-in input/output data formats.
+// Format identifies one of CoordinatorDB's 23 built-in input/output data formats.
 //
-// Use these typed constants with [Client.Export], [Client.InsertReader], and
-// [WithBatchFormat] for full IDE autocomplete and compile-time safety.
+// Use these typed constants with [Executor.Export], [Executor.Insert],
+// [WithInsertFormat], and [WithBatchFormat] for
+// full IDE autocomplete and compile-time safety.
 type Format string
 
 const (
@@ -55,6 +56,9 @@ const (
 	// FormatBinaryColumnBlocks is self-describing uncompressed columnar blocks.
 	FormatBinaryColumnBlocks Format = "binary_column_blocks"
 
+	// FormatChart renders an inline SVG chart (output only).
+	FormatChart Format = "chart"
+
 	// FormatNumPy is single-column NumPy .npy array format.
 	FormatNumPy Format = "numpy"
 
@@ -74,7 +78,7 @@ const (
 	FormatSQLValues Format = "sql_values"
 )
 
-// AllFormats returns all 22 built-in CoordinatorDB formats in canonical name order.
+// AllFormats returns all 23 built-in CoordinatorDB formats in canonical name order.
 func AllFormats() []Format {
 	return []Format{
 		FormatArrowFile,
@@ -83,6 +87,7 @@ func AllFormats() []Format {
 		FormatBinaryRows,
 		FormatBinaryRowsWithNames,
 		FormatBinaryRowsWithNamesAndTypes,
+		FormatChart,
 		FormatCSV,
 		FormatCSVWithNames,
 		FormatCSVWithNamesAndTypes,
@@ -110,7 +115,7 @@ func (f Format) String() string {
 // IsInput reports whether CoordinatorDB accepts this format for INSERT / file input.
 func (f Format) IsInput() bool {
 	switch f {
-	case FormatTable, FormatOneFieldPerLine, "":
+	case FormatTable, FormatOneFieldPerLine, FormatChart, "":
 		return false
 	default:
 		return true
