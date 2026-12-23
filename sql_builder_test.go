@@ -342,10 +342,10 @@ func TestSQLBuilder_FluentAndDeferredErrors(t *testing.T) {
 	// Deferred error propagation: first error wins and subsequent Write* calls are no-ops.
 	bad := coordinatordb.NewSQLBuilder().
 		Write("SELECT * FROM ").
-		WriteIdent("").             // first error: empty ident
+		WriteIdent("").               // first error: empty ident
 		Write(" WHERE id = ?", 1, 2). // second error: ignored
-		WriteList().                // third error: ignored
-		WriteValue(failingValuer{}) // fourth error: ignored
+		WriteList().                  // third error: ignored
+		WriteValue(failingValuer{})   // fourth error: ignored
 
 	if !errors.Is(bad.Err(), coordinatordb.ErrInvalidConfig) {
 		t.Fatalf("expected ErrInvalidConfig from first error, got %v", bad.Err())
