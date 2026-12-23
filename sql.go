@@ -707,6 +707,26 @@ func formatCompositeElementText(v any) (string, error) {
 	return quoteSQLString(fmt.Sprint(v)), nil
 }
 
+// FormatLiteral formats any supported Go value as a safe CoordinatorDB SQL
+// literal.
+//
+// Supported types include nil / typed nil pointers (NULL), bool (true/false),
+// integers, floats (including NaN and ±Inf via CAST), strings (single-quoted
+// with backslash escaping), []byte (hex_decode), [Decimal] (exact Decimal CAST
+// when fractional or >15 digits), [BigInt] and [*big.Int] (to_int128 /
+// to_uint128 / to_int256 / to_uint256), [UUID] (to_uuid), [Date] (to_date /
+// to_date32), [time.Time] (DateTime / DateTime64 UTC CAST), [netip.Addr],
+// [json.RawMessage], [Null], slices/arrays ([...]), maps (map(...)), and
+// [database/sql/driver.Valuer].
+//
+// Example:
+//
+//	lit, err := coordinatordb.FormatLiteral("O'Reilly")
+//	// lit == `'O\'Reilly'`
+func FormatLiteral(v any) (string, error) {
+	return formatSQLLiteral(v)
+}
+
 // formatSQLLiteral formats any supported Go value as a safe CoordinatorDB SQL literal.
 func formatSQLLiteral(v any) (string, error) {
 	if v == nil {

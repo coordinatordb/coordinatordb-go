@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ErrorSubtype classifies every CoordinatorDB error deterministically into a
@@ -393,6 +396,14 @@ type ServerError struct {
 	// InTransaction reports the server's X-CoordinatorDB-In-Transaction header
 	// value on stateful HTTP session responses (nil for stateless requests).
 	InTransaction *bool
+
+	// RetryAfter is the server-advised retry delay parsed from the HTTP
+	// Retry-After response header (supporting both delta-seconds and RFC 9110
+	// HTTP-date formats). Zero when absent or when the server advised immediate retry.
+	RetryAfter time.Duration
+
+	retryAfterSet bool
+	queryID       string
 }
 
 // Error is an alias for [ServerError]. Both [*Error] and [*ServerError] refer
@@ -450,6 +461,14 @@ func (e *ConstraintViolationError) Unwrap() error {
 
 // RateLimitError is returned for backpressure, resource limits, and timeouts
 // ([ErrCodeTooManyParts] 1091, codes 6000–6999, or HTTP 503/504).
+//
+// Inspect [ServerError.RetryAfter] (parsed via [ParseRetryAfter]) to honor
+// server-advised backoff delays:
+//
+//	var rlErr *coordinatordb.RateLimitError
+//	if errors.As(err, &rlErr) && rlErr.RetryAfter > 0 {
+//		// wait rlErr.RetryAfter before retrying
+//	}
 type RateLimitError struct{ *ServerError }
 
 // Unwrap returns the underlying [*ServerError] (aka [*Error]).
@@ -803,6 +822,90 @@ func setErrorInTransaction(err error, inTx *bool) {
 	if errors.As(err, &srvErr) {
 		srvErr.InTransaction = inTx
 	}
+}
+
+func setErrorQueryID(err error, qid string) {
+	if err == nil || qid == "" {
+		return
+	}
+	var srvErr *ServerError
+	if errors.As(err, &srvErr) {
+		srvErr.queryID = qid
+	}
+}
+
+func setErrorRetryAfter(err error, d time.Duration) {
+	if err == nil {
+		return
+	}
+	var srvErr *ServerError
+	if errors.As(err, &srvErr) {
+		if d < 0 {
+			d = 0
+		}
+		srvErr.RetryAfter = d
+		srvErr.retryAfterSet = true
+	}
+}
+
+func extractErrorRetryAfter(err error) (time.Duration, bool) {
+	var srvErr *ServerError
+	if errors.As(err, &srvErr) {
+		if srvErr.retryAfterSet {
+			return srvErr.RetryAfter, true
+		}
+		if srvErr.RetryAfter > 0 {
+			return srvErr.RetryAfter, true
+		}
+	}
+	return 0, false
+}
+
+// ParseRetryAfter parses an HTTP Retry-After header value per RFC 9110 Section
+// 10.2.3, supporting both non-negative integer delta-seconds (e.g. "5" -> 5s,
+// "0" -> 0s) and HTTP-date timestamps via [http.ParseTime] (e.g. IMF-fixdate
+// "Wed, 21 Oct 2026 07:28:00 GMT" -> max(0, target - now)).
+//
+// Returns (0, false) for empty, negative, or unparseable header values.
+func ParseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return 0, false
+	}
+	allDigits := true
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		secs, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil {
+			if errors.Is(err, strconv.ErrRange) {
+				return time.Duration(math.MaxInt64), true
+			}
+			return 0, false
+		}
+		const maxSecs = math.MaxInt64 / int64(time.Second)
+		if secs >= maxSecs {
+			return time.Duration(math.MaxInt64), true
+		}
+		return time.Duration(secs) * time.Second, true
+	}
+
+	target, err := http.ParseTime(trimmed)
+	if err != nil {
+		return 0, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	delta := target.Sub(now)
+	if delta < 0 {
+		delta = 0
+	}
+	return delta, true
 }
 
 var errorCodeNames = map[ErrorCode]string{

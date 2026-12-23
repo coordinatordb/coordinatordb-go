@@ -4,10 +4,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,12 +18,13 @@ import (
 
 // Default connection parameters matching CoordinatorDB server defaults.
 const (
-	DefaultHost           = "127.0.0.1"
-	DefaultHTTPPort       = 24702
-	DefaultHTTPSPort      = 443
-	DefaultDatabase       = "default"
-	DefaultConnectTimeout = 10 * time.Second
-	DefaultSessionTimeout = 60 * time.Second
+	DefaultHost             = "127.0.0.1"
+	DefaultHTTPPort         = 24702
+	DefaultHTTPSPort        = 443
+	DefaultDatabase         = "default"
+	DefaultConnectTimeout   = 10 * time.Second
+	DefaultSessionTimeout   = 60 * time.Second
+	DefaultFailoverCooldown = 5 * time.Second
 )
 
 // Protocol selects the wire transport used by [Client].
@@ -130,6 +133,32 @@ type Options struct {
 	// scoped clone via [Client.WithRawStrings] or per call via [WithRawStrings].
 	RawStrings bool
 
+	// Compression enables optional HTTP response compression by sending
+	// "Accept-Encoding: gzip" on execute/export requests and transparently
+	// decompressing "Content-Encoding: gzip" response streams using stdlib
+	// compress/gzip (without breaking uncompressed CoordinatorDB responses).
+	// Can also be toggled per scoped clone via [Client.WithCompression].
+	Compression bool
+
+	// FailoverCooldown configures the health-aware endpoint cooldown circuit
+	// breaker duration when multiple endpoints are configured. When an endpoint
+	// fails with a failover-eligible error, it is skipped for
+	// max(FailoverCooldown, RetryAfter) while healthy endpoints remain
+	// available, falling back to a half-open probe of the soonest-expiring
+	// endpoint if all endpoints are in cooldown.
+	//
+	// Defaults to [DefaultFailoverCooldown] (5s) when multiple endpoints are
+	// configured. Set to a negative duration (or DSN failover_cooldown=0) to
+	// disable endpoint cooldown.
+	FailoverCooldown time.Duration
+
+	// Settings specifies default per-query CoordinatorDB SETTINGS emitted as
+	// URL query parameters (&<name>=<val>) on execute and insert requests
+	// (never on session_close=1). Can be extended or overridden per scoped
+	// clone ([Client.WithSetting], [Client.WithSettings]) or per request
+	// ([WithSetting], [WithSettings], [WithInsertSetting], [WithBatchSetting]).
+	Settings map[string]any
+
 	// PathPrefix is an optional URL path prefix when CoordinatorDB is mounted
 	// behind an HTTPS reverse proxy (for example "/coordinatordb").
 	PathPrefix string
@@ -209,6 +238,12 @@ func (o *Options) Clone() *Options {
 			cp.Headers[k] = v
 		}
 	}
+	if o.Settings != nil {
+		cp.Settings = make(map[string]any, len(o.Settings))
+		for k, v := range o.Settings {
+			cp.Settings[k] = v
+		}
+	}
 	if o.Retry != nil {
 		retryCopy := *o.Retry
 		cp.Retry = &retryCopy
@@ -233,26 +268,31 @@ func (e endpointConfig) baseURL() string {
 
 // normalizedConfig is the validated, immutable internal representation of Options.
 type normalizedConfig struct {
-	scheme          string
-	host            string
-	port            int
-	endpoints       []endpointConfig
-	database        string
-	username        string
-	password        string
-	tlsConfig       *tls.Config
-	connectTimeout  time.Duration
-	queryTimeout    time.Duration
-	sessionTimeout  time.Duration
-	readOnly        bool
-	rawStrings      bool
-	pathPrefix      string
-	clientName      string
-	headers         map[string]string
-	maxIdleConns    int
-	maxConnsPerHost int
-	idleConnTimeout time.Duration
-	httpClient      *http.Client
+	scheme           string
+	host             string
+	port             int
+	endpoints        []endpointConfig
+	database         string
+	username         string
+	password         string
+	tlsConfig        *tls.Config
+	connectTimeout   time.Duration
+	queryTimeout     time.Duration
+	sessionTimeout   time.Duration
+	readOnly         bool
+	rawStrings       bool
+	compression      bool
+	failoverCooldown time.Duration
+	settings         map[string]any
+	queryID          string
+	queryIDSet       bool
+	pathPrefix       string
+	clientName       string
+	headers          map[string]string
+	maxIdleConns     int
+	maxConnsPerHost  int
+	idleConnTimeout  time.Duration
+	httpClient       *http.Client
 }
 
 func (o *Options) normalize() (*normalizedConfig, error) {
@@ -352,6 +392,23 @@ func (o *Options) normalize() (*normalizedConfig, error) {
 		idleConnTimeout = 90 * time.Second
 	}
 
+	if len(opts.Settings) > 0 {
+		if _, err := mergeAndFormatSettings(opts.Settings, nil); err != nil {
+			return nil, err
+		}
+	}
+
+	var failoverCooldown time.Duration
+	if len(endpoints) > 1 {
+		if opts.FailoverCooldown == 0 {
+			failoverCooldown = DefaultFailoverCooldown
+		} else if opts.FailoverCooldown > 0 {
+			failoverCooldown = opts.FailoverCooldown
+		}
+	} else if opts.FailoverCooldown > 0 {
+		failoverCooldown = opts.FailoverCooldown
+	}
+
 	var tlsCfg *tls.Config
 	if anyHTTPS && opts.HTTPClient == nil {
 		var err error
@@ -362,26 +419,29 @@ func (o *Options) normalize() (*normalizedConfig, error) {
 	}
 
 	return &normalizedConfig{
-		scheme:          primary.scheme,
-		host:            primary.host,
-		port:            primary.port,
-		endpoints:       endpoints,
-		database:        database,
-		username:        opts.Auth.Username,
-		password:        opts.Auth.Password,
-		tlsConfig:       tlsCfg,
-		connectTimeout:  connectTimeout,
-		queryTimeout:    opts.QueryTimeout,
-		sessionTimeout:  sessionTimeout,
-		readOnly:        opts.ReadOnly,
-		rawStrings:      opts.RawStrings,
-		pathPrefix:      primary.pathPrefix,
-		clientName:      clientName,
-		headers:         opts.Headers,
-		maxIdleConns:    maxIdleConns,
-		maxConnsPerHost: opts.MaxConnsPerHost,
-		idleConnTimeout: idleConnTimeout,
-		httpClient:      opts.HTTPClient,
+		scheme:           primary.scheme,
+		host:             primary.host,
+		port:             primary.port,
+		endpoints:        endpoints,
+		database:         database,
+		username:         opts.Auth.Username,
+		password:         opts.Auth.Password,
+		tlsConfig:        tlsCfg,
+		connectTimeout:   connectTimeout,
+		queryTimeout:     opts.QueryTimeout,
+		sessionTimeout:   sessionTimeout,
+		readOnly:         opts.ReadOnly,
+		rawStrings:       opts.RawStrings,
+		compression:      opts.Compression,
+		failoverCooldown: failoverCooldown,
+		settings:         cloneAnyMap(opts.Settings),
+		pathPrefix:       primary.pathPrefix,
+		clientName:       clientName,
+		headers:          opts.Headers,
+		maxIdleConns:     maxIdleConns,
+		maxConnsPerHost:  opts.MaxConnsPerHost,
+		idleConnTimeout:  idleConnTimeout,
+		httpClient:       opts.HTTPClient,
 	}, nil
 }
 
@@ -568,7 +628,7 @@ func normalizePathPrefix(prefix string) string {
 //
 // Supported URL forms:
 //
-//	coordinatordb://[user[:password]@]host[:port][/database][?key=value&...]
+//	coordinatordb://[user[:password]@]host1[:port1][,host2[:port2],...][/database][?key=value&...]
 //	http://[user[:password]@]host[:port][/database][?key=value&...]
 //	https://[user[:password]@]host[:port][/database][?key=value&...]
 //
@@ -585,6 +645,8 @@ func normalizePathPrefix(prefix string) string {
 //   - query_timeout, queryTimeout, socket_timeout, socketTimeout (Go duration or milliseconds)
 //   - session_timeout, sessionTimeout (Go duration like "60s" or positive integer seconds like "60")
 //   - read_only, readOnly (true/false)
+//   - compression (true/false; sends Accept-Encoding: gzip and decompresses gzip streams)
+//   - failover_cooldown, failoverCooldown (Go duration or ms; 0 disables endpoint cooldown)
 //   - path_prefix, pathPrefix
 //   - client_name, clientName
 func ParseDSN(dsn string) (*Options, error) {
@@ -745,6 +807,23 @@ func ParseDSN(dsn string) (*Options, error) {
 			opts.PathPrefix = val
 		case "clientname", "client_name":
 			opts.ClientName = val
+		case "compression":
+			b, err := parseBoolOption(rawKey, val)
+			if err != nil {
+				return nil, err
+			}
+			opts.Compression = b
+		case "failovercooldown", "failover_cooldown":
+			d, err := parseDurationOption(rawKey, val)
+			if err != nil {
+				return nil, err
+			}
+			if d == 0 {
+				// Explicit 0 disables cooldown even in multi-endpoint mode.
+				opts.FailoverCooldown = -1
+			} else {
+				opts.FailoverCooldown = d
+			}
 		default:
 			return nil, fmt.Errorf("%w: unknown DSN parameter %q", ErrInvalidConfig, rawKey)
 		}
@@ -864,7 +943,7 @@ func isCanonicalDSNKey(raw string) bool {
 	switch strings.ToLower(raw) {
 	case "user", "password", "database", "ssl", "ssl_ca", "ssl_cert", "ssl_key",
 		"ssl_verify", "connect_timeout", "query_timeout", "session_timeout",
-		"read_only", "path_prefix", "client_name":
+		"read_only", "path_prefix", "client_name", "compression", "failover_cooldown":
 		return true
 	default:
 		return false
@@ -936,7 +1015,10 @@ type requestConfig struct {
 	readOnly   *bool
 	rawStrings *bool
 	params     map[string]any
+	settings   map[string]any
 	headers    map[string]string
+	queryID    string
+	queryIDSet bool
 	args       []any
 	timeout    time.Duration
 	format     Format
@@ -1029,7 +1111,11 @@ func WithHeaders(headers map[string]string) RequestOption {
 	}
 }
 
-// WithArgs binds positional ? placeholders safely as CoordinatorDB SQL literals.
+// WithArgs binds positional '?' placeholders safely as CoordinatorDB SQL
+// literals via [FormatLiteral].
+//
+// For dynamic table/column identifiers, optional WHERE clauses, or IN (...)
+// lists, use [SQL] / [SQLIdent] / [SQLListSlice] / [NewSQLBuilder].
 func WithArgs(args ...any) RequestOption {
 	return func(c *requestConfig) {
 		c.args = append(c.args, args...)
@@ -1067,18 +1153,62 @@ func WithRawStrings(raw ...bool) RequestOption {
 	}
 }
 
+// WithSetting attaches a single per-query CoordinatorDB SETTING emitted as a
+// URL query parameter (&<name>=<val>), overriding any client-scoped setting of
+// the same name. Empty or reserved parameter names (query, database,
+// session_id, session_timeout, session_check, session_close, param_*) are
+// rejected with [ErrInvalidConfig].
+func WithSetting(name string, value any) RequestOption {
+	return func(c *requestConfig) {
+		if c.settings == nil {
+			c.settings = make(map[string]any, 2)
+		}
+		c.settings[name] = value
+	}
+}
+
+// WithSettings merges multiple per-query CoordinatorDB SETTINGS emitted as URL
+// query parameters (&<name>=<val>), overriding client-scoped settings.
+func WithSettings(settings map[string]any) RequestOption {
+	return func(c *requestConfig) {
+		if len(settings) == 0 {
+			return
+		}
+		if c.settings == nil {
+			c.settings = make(map[string]any, len(settings))
+		}
+		for k, v := range settings {
+			c.settings[k] = v
+		}
+	}
+}
+
+// WithQueryID sets the query correlation ID sent in the
+// X-CoordinatorDB-Query-Id header for a single request (overriding any
+// client-scoped [Client.WithQueryID]). Empty values or values containing CR,
+// LF, or NUL bytes are rejected with [ErrInvalidConfig].
+func WithQueryID(id string) RequestOption {
+	return func(c *requestConfig) {
+		c.queryID = id
+		c.queryIDSet = true
+	}
+}
+
 // InsertOption configures an [Executor.Insert] call.
 type InsertOption func(*insertConfig)
 
 type insertConfig struct {
-	database  string
-	format    Format
-	columns   []string
-	params    map[string]any
-	headers   map[string]string
-	timeout   time.Duration
-	batchSize int
-	readOnly  *bool
+	database   string
+	format     Format
+	columns    []string
+	params     map[string]any
+	settings   map[string]any
+	headers    map[string]string
+	queryID    string
+	queryIDSet bool
+	timeout    time.Duration
+	batchSize  int
+	readOnly   *bool
 }
 
 func applyInsertOptions(opts []InsertOption) insertConfig {
@@ -1187,16 +1317,56 @@ func WithInsertReadWrite() InsertOption {
 	}
 }
 
+// WithInsertSetting attaches a single per-request CoordinatorDB SETTING on an
+// [Executor.Insert] request (for example async_insert=true or
+// wait_for_async_insert=true), overriding client-scoped settings.
+func WithInsertSetting(name string, value any) InsertOption {
+	return func(c *insertConfig) {
+		if c.settings == nil {
+			c.settings = make(map[string]any, 2)
+		}
+		c.settings[name] = value
+	}
+}
+
+// WithInsertSettings merges multiple per-request CoordinatorDB SETTINGS on an
+// [Executor.Insert] request, overriding client-scoped settings.
+func WithInsertSettings(settings map[string]any) InsertOption {
+	return func(c *insertConfig) {
+		if len(settings) == 0 {
+			return
+		}
+		if c.settings == nil {
+			c.settings = make(map[string]any, len(settings))
+		}
+		for k, v := range settings {
+			c.settings[k] = v
+		}
+	}
+}
+
+// WithInsertQueryID sets the X-CoordinatorDB-Query-Id correlation header on an
+// [Executor.Insert] request.
+func WithInsertQueryID(id string) InsertOption {
+	return func(c *insertConfig) {
+		c.queryID = id
+		c.queryIDSet = true
+	}
+}
+
 // BatchOption configures a streaming [Batch] created via [Executor.Batch].
 type BatchOption func(*batchConfig)
 
 type batchConfig struct {
-	database  string
-	columns   []string
-	batchSize int
-	timeout   time.Duration
-	format    Format
-	headers   map[string]string
+	database   string
+	columns    []string
+	batchSize  int
+	timeout    time.Duration
+	format     Format
+	settings   map[string]any
+	headers    map[string]string
+	queryID    string
+	queryIDSet bool
 }
 
 func applyBatchOptions(opts []BatchOption) batchConfig {
@@ -1275,6 +1445,226 @@ func WithBatchHeaders(headers map[string]string) BatchOption {
 			c.headers[k] = v
 		}
 	}
+}
+
+// WithBatchSetting attaches a single per-request CoordinatorDB SETTING on
+// streaming [Batch] INSERT requests (for example async_insert=true or
+// wait_for_async_insert=true), overriding client-scoped settings.
+func WithBatchSetting(name string, value any) BatchOption {
+	return func(c *batchConfig) {
+		if c.settings == nil {
+			c.settings = make(map[string]any, 2)
+		}
+		c.settings[name] = value
+	}
+}
+
+// WithBatchSettings merges multiple per-request CoordinatorDB SETTINGS on
+// streaming [Batch] INSERT requests, overriding client-scoped settings.
+func WithBatchSettings(settings map[string]any) BatchOption {
+	return func(c *batchConfig) {
+		if len(settings) == 0 {
+			return
+		}
+		if c.settings == nil {
+			c.settings = make(map[string]any, len(settings))
+		}
+		for k, v := range settings {
+			c.settings[k] = v
+		}
+	}
+}
+
+// WithBatchQueryID sets the X-CoordinatorDB-Query-Id correlation header on
+// streaming [Batch] INSERT requests.
+func WithBatchQueryID(id string) BatchOption {
+	return func(c *batchConfig) {
+		c.queryID = id
+		c.queryIDSet = true
+	}
+}
+
+func cloneAnyMap(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
+}
+
+func mergeAnyMap(base, override map[string]any) map[string]any {
+	if len(base) == 0 && len(override) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		out[k] = v
+	}
+	return out
+}
+
+func validateSettingName(name string) error {
+	if name == "" || strings.TrimSpace(name) == "" {
+		return fmt.Errorf("%w: setting name cannot be empty", ErrInvalidConfig)
+	}
+	if name != strings.TrimSpace(name) {
+		return fmt.Errorf("%w: setting name %q cannot have leading or trailing whitespace", ErrInvalidConfig, name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '\r' || c == '\n' || c == 0 || c == ' ' || c == '\t' {
+			return fmt.Errorf("%w: setting name %q contains invalid control or whitespace character", ErrInvalidConfig, name)
+		}
+	}
+	lower := strings.ToLower(name)
+	switch lower {
+	case "query", "database", "session_id", "session_timeout", "session_check", "session_close":
+		return fmt.Errorf("%w: setting name %q is a reserved CoordinatorDB HTTP query parameter", ErrInvalidConfig, name)
+	}
+	if strings.HasPrefix(lower, "param_") {
+		return fmt.Errorf("%w: setting name %q cannot start with reserved prefix \"param_\"", ErrInvalidConfig, name)
+	}
+	return nil
+}
+
+func formatSettingValue(v any) (string, error) {
+	if v == nil {
+		return "", fmt.Errorf("%w: setting value cannot be nil", ErrInvalidConfig)
+	}
+	switch val := v.(type) {
+	case bool:
+		if val {
+			return "1", nil
+		}
+		return "0", nil
+	case string:
+		return val, nil
+	case int:
+		return strconv.FormatInt(int64(val), 10), nil
+	case int8:
+		return strconv.FormatInt(int64(val), 10), nil
+	case int16:
+		return strconv.FormatInt(int64(val), 10), nil
+	case int32:
+		return strconv.FormatInt(int64(val), 10), nil
+	case int64:
+		return strconv.FormatInt(val, 10), nil
+	case uint:
+		return strconv.FormatUint(uint64(val), 10), nil
+	case uint8:
+		return strconv.FormatUint(uint64(val), 10), nil
+	case uint16:
+		return strconv.FormatUint(uint64(val), 10), nil
+	case uint32:
+		return strconv.FormatUint(uint64(val), 10), nil
+	case uint64:
+		return strconv.FormatUint(val, 10), nil
+	case float32:
+		f := float64(val)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", fmt.Errorf("%w: setting float value must be finite", ErrInvalidConfig)
+		}
+		return strconv.FormatFloat(f, 'f', -1, 32), nil
+	case float64:
+		if math.IsNaN(val) || math.IsInf(val, 0) {
+			return "", fmt.Errorf("%w: setting float value must be finite", ErrInvalidConfig)
+		}
+		return strconv.FormatFloat(val, 'f', -1, 64), nil
+	}
+
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Bool:
+		if rv.Bool() {
+			return "1", nil
+		}
+		return "0", nil
+	case reflect.String:
+		return rv.String(), nil
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return strconv.FormatInt(rv.Int(), 10), nil
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return strconv.FormatUint(rv.Uint(), 10), nil
+	case reflect.Float32:
+		f := rv.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", fmt.Errorf("%w: setting float value must be finite", ErrInvalidConfig)
+		}
+		return strconv.FormatFloat(f, 'f', -1, 32), nil
+	case reflect.Float64:
+		f := rv.Float()
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", fmt.Errorf("%w: setting float value must be finite", ErrInvalidConfig)
+		}
+		return strconv.FormatFloat(f, 'f', -1, 64), nil
+	}
+	if s, ok := v.(fmt.Stringer); ok {
+		return s.String(), nil
+	}
+	return "", fmt.Errorf("%w: unsupported setting value type %T", ErrInvalidConfig, v)
+}
+
+func mergeAndFormatSettings(base, override map[string]any) (map[string]string, error) {
+	if len(base) == 0 && len(override) == 0 {
+		return nil, nil
+	}
+	merged := mergeAnyMap(base, override)
+	out := make(map[string]string, len(merged))
+	for k, v := range merged {
+		if err := validateSettingName(k); err != nil {
+			return nil, err
+		}
+		formatted, err := formatSettingValue(v)
+		if err != nil {
+			return nil, fmt.Errorf("coordinatordb: setting %q: %w", k, err)
+		}
+		out[k] = formatted
+	}
+	return out, nil
+}
+
+func validateSettingsMap(settings map[string]string) error {
+	for k := range settings {
+		if err := validateSettingName(k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateQueryID(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("%w: query ID cannot be empty", ErrInvalidConfig)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if c == '\r' || c == '\n' || c == 0 {
+			return fmt.Errorf("%w: query ID cannot contain CR, LF, or NUL bytes", ErrInvalidConfig)
+		}
+	}
+	return nil
+}
+
+func resolveRequestQueryID(baseSet bool, baseID string, reqSet bool, reqID string) (string, error) {
+	if reqSet {
+		if err := validateQueryID(reqID); err != nil {
+			return "", err
+		}
+		return reqID, nil
+	}
+	if baseSet {
+		if err := validateQueryID(baseID); err != nil {
+			return "", err
+		}
+		return baseID, nil
+	}
+	return "", nil
 }
 
 // SessionOption configures a stateful server-side HTTP [Session] created via

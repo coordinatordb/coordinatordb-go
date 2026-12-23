@@ -17,11 +17,18 @@ import (
 )
 
 // Batch streams rows into CoordinatorDB via a chunked HTTP INSERT request with
-// O(1) client memory, avoiding TOO_MANY_PARTS on MergeColumns tables.
+// O(1) client memory, avoiding [ErrCodeTooManyParts] on MergeColumns tables.
+//
+// Configure columns, auto-flush size, format, per-query settings, and
+// correlation IDs with [BatchOption] helpers ([WithBatchColumns],
+// [WithBatchSize], [WithBatchFormat], [WithBatchSetting], [WithBatchQueryID]).
 //
 // Typical usage:
 //
-//	batch, err := cdb.Batch(ctx, "events", coordinatordb.WithBatchColumns("id", "kind", "amount"))
+//	batch, err := cdb.Batch(ctx, "events",
+//		coordinatordb.WithBatchColumns("id", "kind", "amount"),
+//		coordinatordb.WithBatchSize(5_000),
+//	)
 //	if err != nil {
 //		return err
 //	}
@@ -38,6 +45,8 @@ type Batch struct {
 	session   *Session // optional stateful HTTP session binding
 	ctx       context.Context
 	cfg       batchConfig
+	settings  map[string]string
+	queryID   string
 	baseQuery string // "INSERT INTO ..." without trailing " FORMAT <fmt>"
 	query     string // "INSERT INTO ... FORMAT <fmt>"
 	columns   []string
@@ -55,6 +64,7 @@ type Batch struct {
 	lastEndpoint   string
 	lastHTTPStatus int
 	lastInTx       *bool
+	lastQueryID    string
 	closed         bool
 	aborted        bool
 	firstErr       error
@@ -70,6 +80,27 @@ func newBatch(ctx context.Context, client *Client, session *Session, target stri
 	cfg := applyBatchOptions(opts)
 	if cfg.format != FormatSQLValues && cfg.format != FormatTSV {
 		return nil, fmt.Errorf("%w: unsupported batch format %q (supported: FormatSQLValues, FormatTSV)", ErrInvalidConfig, cfg.format)
+	}
+
+	var baseSettings map[string]any
+	var baseQIDSet bool
+	var baseQID string
+	if session != nil {
+		baseSettings = session.settings
+		baseQIDSet = session.queryIDSet
+		baseQID = session.queryID
+	} else if client != nil && client.cfg != nil {
+		baseSettings = client.cfg.settings
+		baseQIDSet = client.cfg.queryIDSet
+		baseQID = client.cfg.queryID
+	}
+	settings, err := mergeAndFormatSettings(baseSettings, cfg.settings)
+	if err != nil {
+		return nil, err
+	}
+	queryID, err := resolveRequestQueryID(baseQIDSet, baseQID, cfg.queryIDSet, cfg.queryID)
+	if err != nil {
+		return nil, err
 	}
 
 	trimmed := strings.TrimSpace(target)
@@ -101,6 +132,8 @@ func newBatch(ctx context.Context, client *Client, session *Session, target stri
 		session:   session,
 		ctx:       ctx,
 		cfg:       cfg,
+		settings:  settings,
+		queryID:   queryID,
 		baseQuery: baseQuery,
 		query:     baseQuery + " FORMAT " + string(cfg.format),
 		columns:   cols,
@@ -294,6 +327,10 @@ func (b *Batch) Send() (*InsertResult, error) {
 }
 
 func (b *Batch) resultLocked() *InsertResult {
+	qid := b.lastQueryID
+	if qid == "" {
+		qid = b.queryID
+	}
 	return &InsertResult{
 		RowsSent:      b.rowsSent,
 		Batches:       b.batches,
@@ -301,6 +338,7 @@ func (b *Batch) resultLocked() *InsertResult {
 		Duration:      time.Since(b.started),
 		HTTPStatus:    b.lastHTTPStatus,
 		InTransaction: b.lastInTx,
+		QueryID:       qid,
 	}
 }
 
@@ -356,7 +394,9 @@ func (b *Batch) ensureStreamLocked() error {
 	req := &InsertRequest{
 		Database:         db,
 		Query:            b.query,
+		Settings:         b.settings,
 		Headers:          mergeHeadersCaseInsensitive(b.client.cfg.headers, b.cfg.headers),
+		QueryID:          b.queryID,
 		Body:             pr,
 		Timeout:          timeout,
 		NoDefaultTimeout: noDefaultTimeout,
@@ -413,6 +453,9 @@ func (b *Batch) flushLocked() error {
 		b.lastEndpoint = res.resp.Endpoint
 		b.lastHTTPStatus = res.resp.StatusCode
 		b.lastInTx = res.resp.InTransaction
+		if res.resp.QueryID != "" {
+			b.lastQueryID = res.resp.QueryID
+		}
 	}
 	return nil
 }

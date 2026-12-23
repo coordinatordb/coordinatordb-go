@@ -1,6 +1,7 @@
 package coordinatordb
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -20,6 +21,7 @@ import (
 const (
 	maxErrorBodyBytes   = 64 * 1024
 	headerInTransaction = "X-CoordinatorDB-In-Transaction"
+	headerQueryID       = "X-CoordinatorDB-Query-Id"
 )
 
 // NewHTTPTransport constructs the default CoordinatorDB HTTP/1.1 [Transport]
@@ -140,12 +142,136 @@ func (s *sessionPinStore) delete(id string) (int, bool) {
 	return e.idx, ok
 }
 
+type endpointHealthState struct {
+	unhealthyUntil      time.Time
+	consecutiveFailures int
+}
+
+// endpointHealthTracker maintains per-endpoint cooldown circuit breaker state
+// across multi-endpoint cluster requests.
+type endpointHealthTracker struct {
+	mu       sync.Mutex
+	cooldown time.Duration
+	states   []endpointHealthState
+	nowFunc  func() time.Time
+}
+
+func newEndpointHealthTracker(n int, cooldown time.Duration) *endpointHealthTracker {
+	return &endpointHealthTracker{
+		cooldown: cooldown,
+		states:   make([]endpointHealthState, n),
+		nowFunc:  time.Now,
+	}
+}
+
+func (h *endpointHealthTracker) now() time.Time {
+	if h.nowFunc != nil {
+		return h.nowFunc()
+	}
+	return time.Now()
+}
+
+func (h *endpointHealthTracker) recordSuccess(idx int) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if idx < 0 || idx >= len(h.states) {
+		return
+	}
+	h.states[idx].unhealthyUntil = time.Time{}
+	h.states[idx].consecutiveFailures = 0
+}
+
+func (h *endpointHealthTracker) recordFailure(idx int, retryAfter time.Duration) {
+	if h == nil || h.cooldown <= 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if idx < 0 || idx >= len(h.states) {
+		return
+	}
+	dur := h.cooldown
+	if retryAfter > dur {
+		dur = retryAfter
+	}
+	if dur <= 0 {
+		return
+	}
+	now := h.now()
+	h.states[idx].consecutiveFailures++
+	until := now.Add(dur)
+	if until.After(h.states[idx].unhealthyUntil) {
+		h.states[idx].unhealthyUntil = until
+	}
+}
+
+// candidates returns ordered endpoint indices starting from start.
+// When cooldown is enabled and at least one endpoint is healthy, only healthy
+// endpoints are returned (skipping cooled-down dead nodes). If ALL endpoints
+// are in cooldown, all endpoints are returned ordered by soonest-expiring
+// cooldown first (half-open probe fallback).
+func (h *endpointHealthTracker) candidates(start int) []int {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	n := len(h.states)
+	if n == 0 {
+		return nil
+	}
+	if n == 1 {
+		return []int{0}
+	}
+	if start < 0 {
+		start = 0
+	}
+	start %= n
+
+	if h.cooldown <= 0 {
+		out := make([]int, n)
+		for offset := 0; offset < n; offset++ {
+			out[offset] = (start + offset) % n
+		}
+		return out
+	}
+
+	now := h.now()
+	healthy := make([]int, 0, n)
+	cooled := make([]int, 0, n)
+	for offset := 0; offset < n; offset++ {
+		idx := (start + offset) % n
+		until := h.states[idx].unhealthyUntil
+		if until.IsZero() || !now.Before(until) {
+			healthy = append(healthy, idx)
+		} else {
+			cooled = append(cooled, idx)
+		}
+	}
+	if len(healthy) > 0 {
+		return healthy
+	}
+
+	// Half-open probe fallback: all endpoints are in cooldown; probe starting
+	// from the endpoint whose cooldown expires soonest.
+	sort.SliceStable(cooled, func(i, j int) bool {
+		return h.states[cooled[i]].unhealthyUntil.Before(h.states[cooled[j]].unhealthyUntil)
+	})
+	return cooled
+}
+
 // httpTransport implements [Transport] over CoordinatorDB's HTTP/1.1 SQL API
-// with multi-endpoint cluster failover and sticky stateful session pinning.
+// with multi-endpoint cluster failover, health-aware endpoint cooldown, and
+// sticky stateful session pinning.
 type httpTransport struct {
 	cfg        *normalizedConfig
 	endpoints  []endpointConfig
 	activeIdx  atomic.Uint64
+	health     *endpointHealthTracker
 	sessionPin *sessionPinStore
 	httpClient *http.Client
 	ownedPool  *http.Transport
@@ -173,6 +299,10 @@ func newHTTPTransport(cfg *normalizedConfig) *httpTransport {
 			IdleConnTimeout:       cfg.idleConnTimeout,
 			TLSHandshakeTimeout:   cfg.connectTimeout,
 			ExpectContinueTimeout: 1 * time.Second,
+			// Compression is opt-in via Options.Compression / Client.WithCompression
+			// so Accept-Encoding: gzip is only sent when explicitly enabled and
+			// decompressed in streaming fashion via compress/gzip.
+			DisableCompression: true,
 			// CoordinatorDB serves HTTP/1.1; disable implicit HTTP/2 attempts on HTTPS proxies
 			// unless a custom HTTPClient is provided.
 			ForceAttemptHTTP2: false,
@@ -206,6 +336,7 @@ func newHTTPTransport(cfg *normalizedConfig) *httpTransport {
 	return &httpTransport{
 		cfg:        cfg,
 		endpoints:  eps,
+		health:     newEndpointHealthTracker(len(eps), cfg.failoverCooldown),
 		sessionPin: newSessionPinStore(),
 		httpClient: client,
 		ownedPool:  ownedPool,
@@ -223,18 +354,24 @@ func (t *httpTransport) currentEndpointIndex() int {
 
 func (t *httpTransport) Ping(ctx context.Context) (PingResult, error) {
 	start := t.currentEndpointIndex()
+	candidates := t.health.candidates(start)
 	var lastErr error
-	for offset := 0; offset < len(t.endpoints); offset++ {
-		idx := (start + offset) % len(t.endpoints)
+	for i, idx := range candidates {
 		res, err := t.pingEndpoint(ctx, t.endpoints[idx])
 		if err == nil {
+			t.health.recordSuccess(idx)
 			if idx != start {
 				t.activeIdx.Store(uint64(idx))
 			}
 			return res, nil
 		}
 		lastErr = err
-		if offset+1 >= len(t.endpoints) || !shouldFailoverRead(ctx, err) {
+		canFailover := shouldFailoverRead(ctx, err)
+		if canFailover {
+			ra, _ := extractErrorRetryAfter(err)
+			t.health.recordFailure(idx, ra)
+		}
+		if i+1 >= len(candidates) || !canFailover {
 			return PingResult{}, err
 		}
 	}
@@ -280,8 +417,12 @@ func (t *httpTransport) pingEndpoint(ctx context.Context, ep endpointConfig) (Pi
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return PingResult{}, ParseServerError(resp.StatusCode, string(body))
+		body, _ := readResponseBodyForError(resp)
+		srvErr := ParseServerError(resp.StatusCode, string(body))
+		if ra, ok := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+			setErrorRetryAfter(srvErr, ra)
+		}
+		return PingResult{}, srvErr
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -307,16 +448,27 @@ func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exec
 		if pinned, ok := t.sessionPin.get(req.Session.ID); ok {
 			resp, err := t.executeEndpoint(ctx, t.endpoints[pinned], req)
 			if err == nil {
+				t.health.recordSuccess(pinned)
 				t.sessionPin.touch(req.Session.ID, req.Session.Timeout)
+			} else {
+				canFailover := shouldFailoverWrite(ctx, err)
+				if req.ReadOnly {
+					canFailover = shouldFailoverRead(ctx, err)
+				}
+				if canFailover {
+					ra, _ := extractErrorRetryAfter(err)
+					t.health.recordFailure(pinned, ra)
+				}
 			}
 			return resp, err
 		}
 		start := t.currentEndpointIndex()
+		candidates := t.health.candidates(start)
 		var lastErr error
-		for offset := 0; offset < len(t.endpoints); offset++ {
-			idx := (start + offset) % len(t.endpoints)
+		for i, idx := range candidates {
 			resp, err := t.executeEndpoint(ctx, t.endpoints[idx], req)
 			if err == nil {
+				t.health.recordSuccess(idx)
 				t.sessionPin.set(req.Session.ID, idx, req.Session.Timeout)
 				if idx != start {
 					t.activeIdx.Store(uint64(idx))
@@ -329,7 +481,12 @@ func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exec
 				return nil, err
 			}
 			lastErr = err
-			if req.Session.Check || offset+1 >= len(t.endpoints) || !shouldFailoverWrite(ctx, err) {
+			canFailover := shouldFailoverWrite(ctx, err)
+			if canFailover {
+				ra, _ := extractErrorRetryAfter(err)
+				t.health.recordFailure(idx, ra)
+			}
+			if req.Session.Check || i+1 >= len(candidates) || !canFailover {
 				return nil, err
 			}
 		}
@@ -337,25 +494,27 @@ func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exec
 	}
 
 	start := t.currentEndpointIndex()
+	candidates := t.health.candidates(start)
 	var lastErr error
-	for offset := 0; offset < len(t.endpoints); offset++ {
-		idx := (start + offset) % len(t.endpoints)
+	for i, idx := range candidates {
 		resp, err := t.executeEndpoint(ctx, t.endpoints[idx], req)
 		if err == nil {
+			t.health.recordSuccess(idx)
 			if idx != start {
 				t.activeIdx.Store(uint64(idx))
 			}
 			return resp, nil
 		}
 		lastErr = err
-		if offset+1 >= len(t.endpoints) {
-			return nil, err
-		}
 		canFailover := shouldFailoverWrite(ctx, err)
 		if req.ReadOnly {
 			canFailover = shouldFailoverRead(ctx, err)
 		}
-		if !canFailover {
+		if canFailover {
+			ra, _ := extractErrorRetryAfter(err)
+			t.health.recordFailure(idx, ra)
+		}
+		if i+1 >= len(candidates) || !canFailover {
 			return nil, err
 		}
 	}
@@ -363,16 +522,25 @@ func (t *httpTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exec
 }
 
 func (t *httpTransport) executeEndpoint(ctx context.Context, ep endpointConfig, req *ExecuteRequest) (*ExecuteResponse, error) {
+	if err := validateSettingsMap(req.Settings); err != nil {
+		return nil, err
+	}
+	if req.QueryID != "" {
+		if err := validateQueryID(req.QueryID); err != nil {
+			return nil, err
+		}
+	}
+
 	ctx, cancel := t.withEffectiveTimeout(ctx, req.Timeout, req.NoDefaultTimeout)
 	baseURL := ep.baseURL()
 
 	var httpReq *http.Request
 	var err error
 	if req.ReadOnly {
-		endpoint := t.buildQueryURL(ep, req.Database, req.SQL, req.Params, req.Session)
+		endpoint := t.buildQueryURL(ep, req.Database, req.SQL, req.Params, req.Settings, req.Session)
 		httpReq, err = http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	} else {
-		endpoint := t.buildQueryURL(ep, req.Database, "", req.Params, req.Session)
+		endpoint := t.buildQueryURL(ep, req.Database, "", req.Params, req.Settings, req.Session)
 		httpReq, err = http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(req.SQL))
 		if err == nil {
 			httpReq.Header.Set("Content-Type", "text/plain; charset=utf-8")
@@ -383,6 +551,12 @@ func (t *httpTransport) executeEndpoint(ctx context.Context, ep endpointConfig, 
 		return nil, fmt.Errorf("coordinatordb: build HTTP request: %w", err)
 	}
 	t.applyHeaders(httpReq, req.Headers)
+	if req.QueryID != "" {
+		httpReq.Header.Set(headerQueryID, req.QueryID)
+	}
+	if req.Compression && httpReq.Header.Get("Accept-Encoding") == "" {
+		httpReq.Header.Set("Accept-Encoding", "gzip")
+	}
 
 	resp, err := t.httpClient.Do(httpReq)
 	if err != nil {
@@ -391,22 +565,33 @@ func (t *httpTransport) executeEndpoint(ctx context.Context, ep endpointConfig, 
 	}
 
 	inTx := parseInTransactionHeader(resp.Header.Get(headerInTransaction))
+	resolvedQueryID := resolveResponseQueryID(resp.Header.Get(headerQueryID), req.QueryID)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		body, _ := readResponseBodyForError(resp)
 		_ = resp.Body.Close()
 		cancel()
 		srvErr := ParseServerError(resp.StatusCode, string(body))
 		setErrorInTransaction(srvErr, inTx)
+		setErrorQueryID(srvErr, resolvedQueryID)
+		if ra, ok := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+			setErrorRetryAfter(srvErr, ra)
+		}
 		return nil, srvErr
 	}
 
+	var body io.ReadCloser = resp.Body
+	if hasGzipContentEncoding(resp.Header.Get("Content-Encoding")) {
+		body = &gzipBodyReadCloser{raw: resp.Body}
+	}
+
 	return &ExecuteResponse{
-		Body:          &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancel},
+		Body:          &cancelOnCloseReadCloser{ReadCloser: body, cancel: cancel},
 		ContentType:   resp.Header.Get("Content-Type"),
 		StatusCode:    resp.StatusCode,
 		Endpoint:      baseURL,
 		InTransaction: inTx,
+		QueryID:       resolvedQueryID,
 	}, nil
 }
 
@@ -426,21 +611,26 @@ func (t *httpTransport) Insert(ctx context.Context, req *InsertRequest) (*Insert
 		if pinned, ok := t.sessionPin.get(req.Session.ID); ok {
 			resp, err := t.insertEndpoint(ctx, t.endpoints[pinned], req)
 			if err == nil {
+				t.health.recordSuccess(pinned)
 				t.sessionPin.touch(req.Session.ID, req.Session.Timeout)
+			} else if shouldFailoverWrite(ctx, err) {
+				ra, _ := extractErrorRetryAfter(err)
+				t.health.recordFailure(pinned, ra)
 			}
 			return resp, err
 		}
 		start := t.currentEndpointIndex()
+		candidates := t.health.candidates(start)
 		var lastErr error
-		for offset := 0; offset < len(t.endpoints); offset++ {
-			if offset > 0 && canSeek {
+		for i, idx := range candidates {
+			if i > 0 && canSeek {
 				if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
 					return nil, lastErr
 				}
 			}
-			idx := (start + offset) % len(t.endpoints)
 			resp, err := t.insertEndpoint(ctx, t.endpoints[idx], req)
 			if err == nil {
+				t.health.recordSuccess(idx)
 				t.sessionPin.set(req.Session.ID, idx, req.Session.Timeout)
 				if idx != start {
 					t.activeIdx.Store(uint64(idx))
@@ -453,7 +643,12 @@ func (t *httpTransport) Insert(ctx context.Context, req *InsertRequest) (*Insert
 				return nil, err
 			}
 			lastErr = err
-			if !canSeek || req.Session.Check || offset+1 >= len(t.endpoints) || !shouldFailoverWrite(ctx, err) {
+			canFailover := shouldFailoverWrite(ctx, err)
+			if canFailover {
+				ra, _ := extractErrorRetryAfter(err)
+				t.health.recordFailure(idx, ra)
+			}
+			if !canSeek || req.Session.Check || i+1 >= len(candidates) || !canFailover {
 				return nil, err
 			}
 		}
@@ -461,23 +656,29 @@ func (t *httpTransport) Insert(ctx context.Context, req *InsertRequest) (*Insert
 	}
 
 	start := t.currentEndpointIndex()
+	candidates := t.health.candidates(start)
 	var lastErr error
-	for offset := 0; offset < len(t.endpoints); offset++ {
-		if offset > 0 && canSeek {
+	for i, idx := range candidates {
+		if i > 0 && canSeek {
 			if _, err := seeker.Seek(startPos, io.SeekStart); err != nil {
 				return nil, lastErr
 			}
 		}
-		idx := (start + offset) % len(t.endpoints)
 		resp, err := t.insertEndpoint(ctx, t.endpoints[idx], req)
 		if err == nil {
+			t.health.recordSuccess(idx)
 			if idx != start {
 				t.activeIdx.Store(uint64(idx))
 			}
 			return resp, nil
 		}
 		lastErr = err
-		if !canSeek || offset+1 >= len(t.endpoints) || !shouldFailoverWrite(ctx, err) {
+		canFailover := shouldFailoverWrite(ctx, err)
+		if canFailover {
+			ra, _ := extractErrorRetryAfter(err)
+			t.health.recordFailure(idx, ra)
+		}
+		if !canSeek || i+1 >= len(candidates) || !canFailover {
 			return nil, err
 		}
 	}
@@ -485,16 +686,28 @@ func (t *httpTransport) Insert(ctx context.Context, req *InsertRequest) (*Insert
 }
 
 func (t *httpTransport) insertEndpoint(ctx context.Context, ep endpointConfig, req *InsertRequest) (*InsertResponse, error) {
+	if err := validateSettingsMap(req.Settings); err != nil {
+		return nil, err
+	}
+	if req.QueryID != "" {
+		if err := validateQueryID(req.QueryID); err != nil {
+			return nil, err
+		}
+	}
+
 	ctx, cancel := t.withEffectiveTimeout(ctx, req.Timeout, req.NoDefaultTimeout)
 	defer cancel()
 
 	baseURL := ep.baseURL()
-	endpoint := t.buildQueryURL(ep, req.Database, req.Query, req.Params, req.Session)
+	endpoint := t.buildQueryURL(ep, req.Database, req.Query, req.Params, req.Settings, req.Session)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, req.Body)
 	if err != nil {
 		return nil, fmt.Errorf("coordinatordb: build INSERT HTTP request: %w", err)
 	}
 	t.applyHeaders(httpReq, req.Headers)
+	if req.QueryID != "" {
+		httpReq.Header.Set(headerQueryID, req.QueryID)
+	}
 	httpReq.Header.Set("Content-Type", "application/octet-stream")
 
 	resp, err := t.httpClient.Do(httpReq)
@@ -507,16 +720,22 @@ func (t *httpTransport) insertEndpoint(ctx context.Context, ep endpointConfig, r
 	}()
 
 	inTx := parseInTransactionHeader(resp.Header.Get(headerInTransaction))
+	resolvedQueryID := resolveResponseQueryID(resp.Header.Get(headerQueryID), req.QueryID)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		body, _ := readResponseBodyForError(resp)
 		srvErr := ParseServerError(resp.StatusCode, string(body))
 		setErrorInTransaction(srvErr, inTx)
+		setErrorQueryID(srvErr, resolvedQueryID)
+		if ra, ok := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+			setErrorRetryAfter(srvErr, ra)
+		}
 		return nil, srvErr
 	}
 	return &InsertResponse{
 		StatusCode:    resp.StatusCode,
 		Endpoint:      baseURL,
 		InTransaction: inTx,
+		QueryID:       resolvedQueryID,
 	}, nil
 }
 
@@ -556,8 +775,12 @@ func (t *httpTransport) CloseSession(ctx context.Context, sessionID string) erro
 	}()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return ParseServerError(resp.StatusCode, string(body))
+		body, _ := readResponseBodyForError(resp)
+		srvErr := ParseServerError(resp.StatusCode, string(body))
+		if ra, ok := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+			setErrorRetryAfter(srvErr, ra)
+		}
+		return srvErr
 	}
 	return nil
 }
@@ -595,7 +818,7 @@ func (t *httpTransport) withEffectiveTimeout(ctx context.Context, override time.
 	return context.WithTimeout(ctx, timeout)
 }
 
-func (t *httpTransport) buildQueryURL(ep endpointConfig, database, query string, params map[string]string, session *SessionOptions) string {
+func (t *httpTransport) buildQueryURL(ep endpointConfig, database, query string, params, settings map[string]string, session *SessionOptions) string {
 	var sb strings.Builder
 	sb.WriteString(ep.baseURL())
 	sb.WriteByte('/')
@@ -646,6 +869,16 @@ func (t *httpTransport) buildQueryURL(ep endpointConfig, database, query string,
 		sort.Strings(keys)
 		for _, k := range keys {
 			appendKV("param_"+k, params[k])
+		}
+	}
+	if len(settings) > 0 {
+		keys := make([]string, 0, len(settings))
+		for k := range settings {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			appendKV(k, settings[k])
 		}
 	}
 	return sb.String()
@@ -722,6 +955,77 @@ func parseInTransactionHeader(val string) *bool {
 	default:
 		return nil
 	}
+}
+
+func resolveResponseQueryID(headerVal, sentID string) string {
+	if trimmed := strings.TrimSpace(headerVal); trimmed != "" {
+		return trimmed
+	}
+	return sentID
+}
+
+func hasGzipContentEncoding(headerVal string) bool {
+	if headerVal == "" {
+		return false
+	}
+	for _, part := range strings.Split(headerVal, ",") {
+		tok := strings.ToLower(strings.TrimSpace(part))
+		if tok == "gzip" || tok == "x-gzip" {
+			return true
+		}
+	}
+	return false
+}
+
+func readResponseBodyForError(resp *http.Response) ([]byte, error) {
+	if resp == nil || resp.Body == nil {
+		return nil, nil
+	}
+	if hasGzipContentEncoding(resp.Header.Get("Content-Encoding")) {
+		gr, err := gzip.NewReader(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		if err == nil {
+			defer func() { _ = gr.Close() }()
+			return io.ReadAll(io.LimitReader(gr, maxErrorBodyBytes))
+		}
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+}
+
+type gzipBodyReadCloser struct {
+	raw    io.ReadCloser
+	gr     *gzip.Reader
+	closed bool
+}
+
+func (g *gzipBodyReadCloser) Read(p []byte) (int, error) {
+	if g.closed {
+		return 0, io.EOF
+	}
+	if g.gr == nil {
+		gr, err := gzip.NewReader(g.raw)
+		if err != nil {
+			return 0, err
+		}
+		g.gr = gr
+	}
+	return g.gr.Read(p)
+}
+
+func (g *gzipBodyReadCloser) Close() error {
+	if g.closed {
+		return nil
+	}
+	g.closed = true
+	var grErr error
+	if g.gr != nil {
+		grErr = g.gr.Close()
+		g.gr = nil
+	}
+	rawErr := g.raw.Close()
+	if grErr != nil {
+		return grErr
+	}
+	return rawErr
 }
 
 type cancelOnCloseReadCloser struct {

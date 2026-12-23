@@ -11,9 +11,20 @@ import (
 )
 
 // Executor is the unified 5-method execution interface implemented identically
-// by [*Client], [*Session], and [*Tx]. Application and repository code can
-// accept an Executor transparently across stateless requests, stateful HTTP
-// sessions, and ACID MVCC transactions.
+// by [*Client], [*Session], and [*Tx].
+//
+// Application and repository functions can accept an Executor transparently
+// across stateless requests, stateful HTTP sessions, and ACID MVCC
+// transactions, and pair it directly with the package-level generic helpers
+// ([QueryAll], [QueryOne], [QueryFirst], [QueryScalar], [QueryColumn]) or
+// safely composed SQL from [SQL] / [NewSQLBuilder]:
+//
+//	func listEvents(ctx context.Context, exec coordinatordb.Executor, kind string) ([]Event, error) {
+//		return coordinatordb.QueryAll[Event](ctx, exec,
+//			"SELECT id, kind, amount FROM events WHERE kind = ? ORDER BY id",
+//			coordinatordb.WithArgs(kind),
+//		)
+//	}
 type Executor interface {
 	// Query executes a result-producing SQL query and returns an O(1)-memory
 	// streaming [*QueryResult].
@@ -117,7 +128,7 @@ func insertData(
 		return rawInsert(ctx, prefix, cfg.format, strings.NewReader(src), cfg)
 	}
 
-	batchOpts := make([]BatchOption, 0, 5)
+	batchOpts := make([]BatchOption, 0, 7)
 	if cfg.database != "" {
 		batchOpts = append(batchOpts, WithBatchDatabase(cfg.database))
 	}
@@ -126,6 +137,12 @@ func insertData(
 	}
 	if len(cfg.headers) > 0 {
 		batchOpts = append(batchOpts, WithBatchHeaders(cfg.headers))
+	}
+	if len(cfg.settings) > 0 {
+		batchOpts = append(batchOpts, WithBatchSettings(cfg.settings))
+	}
+	if cfg.queryIDSet {
+		batchOpts = append(batchOpts, WithBatchQueryID(cfg.queryID))
 	}
 	if cfg.batchSize > 0 {
 		batchOpts = append(batchOpts, WithBatchSize(cfg.batchSize))

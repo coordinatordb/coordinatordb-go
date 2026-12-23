@@ -1,6 +1,7 @@
 package coordinatordb
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -199,6 +200,100 @@ func Column[T any](res *QueryResult, col any) ([]T, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// QueryAll executes sql on exec (any [*Client], [*Session], or [*Tx]) and
+// materializes all rows into a strongly-typed slice []T, closing the underlying
+// stream automatically.
+//
+// Works directly with SQL built via [SQL] or [NewSQLBuilder]:
+//
+//	rows, err := coordinatordb.QueryAll[Event](ctx, cdb,
+//		"SELECT id, kind, amount FROM events WHERE kind = ? ORDER BY id",
+//		coordinatordb.WithArgs("purchase"),
+//		coordinatordb.WithReadOnly(),
+//	)
+func QueryAll[T any](ctx context.Context, exec Executor, sql string, opts ...RequestOption) ([]T, error) {
+	if exec == nil {
+		return nil, fmt.Errorf("%w: QueryAll executor is nil", ErrInvalidConfig)
+	}
+	res, err := exec.Query(ctx, sql, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return All[T](res)
+}
+
+// QueryOne executes sql on exec (any [*Client], [*Session], or [*Tx]), expects
+// exactly one row scanned into T, and closes the stream automatically.
+// Returns [ErrNoRows] if zero rows are returned or [ErrTooManyRows] if more
+// than one row is returned.
+//
+//	ev, err := coordinatordb.QueryOne[Event](ctx, cdb,
+//		"SELECT id, kind, amount FROM events WHERE id = ?",
+//		coordinatordb.WithArgs(42),
+//	)
+func QueryOne[T any](ctx context.Context, exec Executor, sql string, opts ...RequestOption) (T, error) {
+	var zero T
+	if exec == nil {
+		return zero, fmt.Errorf("%w: QueryOne executor is nil", ErrInvalidConfig)
+	}
+	res, err := exec.Query(ctx, sql, opts...)
+	if err != nil {
+		return zero, err
+	}
+	return One[T](res)
+}
+
+// QueryFirst executes sql on exec (any [*Client], [*Session], or [*Tx]) and
+// returns the first row scanned into T as (val, true, nil), or
+// (zero, false, nil) if zero rows are returned, closing the stream in all cases.
+func QueryFirst[T any](ctx context.Context, exec Executor, sql string, opts ...RequestOption) (T, bool, error) {
+	var zero T
+	if exec == nil {
+		return zero, false, fmt.Errorf("%w: QueryFirst executor is nil", ErrInvalidConfig)
+	}
+	res, err := exec.Query(ctx, sql, opts...)
+	if err != nil {
+		return zero, false, err
+	}
+	return First[T](res)
+}
+
+// QueryScalar executes sql on exec (any [*Client], [*Session], or [*Tx]),
+// scans column 0 of the single row into T, and closes the stream automatically.
+// Returns [ErrNoRows] if zero rows are returned or [ErrTooManyRows] if more
+// than one row is returned.
+//
+//	total, err := coordinatordb.QueryScalar[uint64](ctx, cdb,
+//		"SELECT count() FROM events",
+//		coordinatordb.WithReadOnly(),
+//	)
+func QueryScalar[T any](ctx context.Context, exec Executor, sql string, opts ...RequestOption) (T, error) {
+	var zero T
+	if exec == nil {
+		return zero, fmt.Errorf("%w: QueryScalar executor is nil", ErrInvalidConfig)
+	}
+	res, err := exec.Query(ctx, sql, opts...)
+	if err != nil {
+		return zero, err
+	}
+	return Scalar[T](res)
+}
+
+// QueryColumn executes sql on exec (any [*Client], [*Session], or [*Tx]),
+// collects all values of a single column across all rows into []T, and closes
+// the stream automatically. col may be either a 0-based integer index (int) or a
+// column name (string).
+func QueryColumn[T any](ctx context.Context, exec Executor, sql string, col any, opts ...RequestOption) ([]T, error) {
+	if exec == nil {
+		return nil, fmt.Errorf("%w: QueryColumn executor is nil", ErrInvalidConfig)
+	}
+	res, err := exec.Query(ctx, sql, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return Column[T](res, col)
 }
 
 func resolveColumnIndex(columns []string, col any) (int, error) {

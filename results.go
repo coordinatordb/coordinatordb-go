@@ -25,6 +25,11 @@ type ResponseMeta struct {
 	// InTransaction reports the server's X-CoordinatorDB-In-Transaction header
 	// value on stateful HTTP session responses (nil on stateless requests).
 	InTransaction *bool
+
+	// QueryID is the resolved query correlation ID (preferring the server-echoed
+	// X-CoordinatorDB-Query-Id header if present, otherwise the client-supplied
+	// query ID; empty when neither was set).
+	QueryID string
 }
 
 // ExecResult reports the outcome of a DDL/DML [Executor.Exec] call.
@@ -41,6 +46,9 @@ type ExecResult struct {
 	// InTransaction reports the server's X-CoordinatorDB-In-Transaction header
 	// value on stateful HTTP session responses (nil on stateless requests).
 	InTransaction *bool
+
+	// QueryID is the resolved query correlation ID (X-CoordinatorDB-Query-Id).
+	QueryID string
 }
 
 // Meta returns the [ResponseMeta] for this execution.
@@ -53,6 +61,7 @@ func (r *ExecResult) Meta() ResponseMeta {
 		Duration:      r.Duration,
 		HTTPStatus:    r.HTTPStatus,
 		InTransaction: r.InTransaction,
+		QueryID:       r.QueryID,
 	}
 }
 
@@ -77,6 +86,9 @@ type InsertResult struct {
 	// InTransaction reports the server's X-CoordinatorDB-In-Transaction header
 	// value on stateful HTTP session responses (nil on stateless requests).
 	InTransaction *bool
+
+	// QueryID is the resolved query correlation ID (X-CoordinatorDB-Query-Id).
+	QueryID string
 }
 
 // Meta returns the [ResponseMeta] for this insert.
@@ -89,6 +101,7 @@ func (r *InsertResult) Meta() ResponseMeta {
 		Duration:      r.Duration,
 		HTTPStatus:    r.HTTPStatus,
 		InTransaction: r.InTransaction,
+		QueryID:       r.QueryID,
 	}
 }
 
@@ -100,6 +113,15 @@ func (r *InsertResult) Meta() ResponseMeta {
 // collector such as [All], [One], [First], [Scalar], [Column],
 // [QueryResult.AllMaps], [QueryResult.OneMap], [QueryResult.FirstMap], or
 // [QueryResult.Scalar] which close the stream automatically.
+//
+// Example:
+//
+//	res, err := cdb.Query(ctx, "SELECT id, kind FROM events ORDER BY id")
+//	if err != nil {
+//		return err
+//	}
+//	rows, err := coordinatordb.All[Event](res)
+//	meta := res.Meta() // Endpoint, Duration, HTTPStatus, QueryID
 type QueryResult struct {
 	rows *Rows
 	meta ResponseMeta
@@ -297,13 +319,23 @@ func (r *QueryResult) Scalar() (any, error) {
 	return val, nil
 }
 
-// ExportResult streams formatted query output (such as Parquet, Arrow, CSV,
-// JSONLines, or XLSX) directly from CoordinatorDB without buffering the full
-// payload in memory.
+// ExportResult streams formatted query output (such as [FormatParquet],
+// [FormatArrowStream], [FormatCSVWithNames], [FormatJSONLines], or
+// [FormatXLSX]) directly from CoordinatorDB without buffering the full payload
+// in memory.
 //
 // ExportResult implements [io.ReadCloser] and [io.WriterTo]. Always call
 // [ExportResult.Close] (or consume via [ExportResult.Bytes],
 // [ExportResult.WriteTo], or [ExportResult.SaveTo], which close automatically).
+//
+// Example:
+//
+//	exp, err := cdb.Export(ctx, "SELECT * FROM events", coordinatordb.FormatParquet)
+//	if err != nil {
+//		return err
+//	}
+//	defer exp.Close()
+//	_, err = exp.SaveTo("events.parquet")
 type ExportResult struct {
 	body        io.ReadCloser
 	format      Format

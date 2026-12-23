@@ -56,7 +56,7 @@ func (r *retryTransport) Ping(ctx context.Context) (PingResult, error) {
 	var err error
 	for attempt := 0; attempt <= r.policy.MaxRetries; attempt++ {
 		if attempt > 0 {
-			if sleepErr := sleepBackoff(ctx, r.policy, attempt); sleepErr != nil {
+			if sleepErr := sleepBackoffForError(ctx, r.policy, attempt, err); sleepErr != nil {
 				return PingResult{}, sleepErr
 			}
 		}
@@ -80,7 +80,7 @@ func (r *retryTransport) Execute(ctx context.Context, req *ExecuteRequest) (*Exe
 	var err error
 	for attempt := 0; attempt <= r.policy.MaxRetries; attempt++ {
 		if attempt > 0 {
-			if sleepErr := sleepBackoff(ctx, r.policy, attempt); sleepErr != nil {
+			if sleepErr := sleepBackoffForError(ctx, r.policy, attempt, err); sleepErr != nil {
 				return nil, sleepErr
 			}
 		}
@@ -128,19 +128,40 @@ func isRetryableTransportError(ctx context.Context, err error) bool {
 }
 
 func sleepBackoff(ctx context.Context, policy RetryPolicy, attempt int) error {
-	delay := policy.InitialBackoff
-	for i := 1; i < attempt && delay < policy.MaxBackoff; i++ {
-		delay *= 2
-		if delay > policy.MaxBackoff {
+	return sleepBackoffForError(ctx, policy, attempt, nil)
+}
+
+func sleepBackoffForError(ctx context.Context, policy RetryPolicy, attempt int, lastErr error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	var delay time.Duration
+	if retryAfter, ok := extractErrorRetryAfter(lastErr); ok {
+		delay = retryAfter
+		if policy.MaxBackoff > 0 && delay > policy.MaxBackoff {
 			delay = policy.MaxBackoff
-			break
+		}
+	} else {
+		delay = policy.InitialBackoff
+		for i := 1; i < attempt && delay < policy.MaxBackoff; i++ {
+			delay *= 2
+			if delay > policy.MaxBackoff {
+				delay = policy.MaxBackoff
+				break
+			}
+		}
+		// Apply full jitter in [delay/2, delay] to prevent thundering herds.
+		half := delay / 2
+		if half > 0 {
+			delay = half + time.Duration(rand.Int63n(int64(half)+1))
 		}
 	}
-	// Apply full jitter in [delay/2, delay] to prevent thundering herds.
-	half := delay / 2
-	if half > 0 {
-		delay = half + time.Duration(rand.Int63n(int64(half)+1))
+
+	if delay <= 0 {
+		return ctx.Err()
 	}
+
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {

@@ -22,6 +22,20 @@ import (
 // Start a transaction via [Client.Transaction] / [Session.Transaction]
 // (automatic commit/rollback and conflict retries) or
 // [Client.BeginTransaction] / [Session.BeginTransaction].
+//
+// Example:
+//
+//	err := cdb.Transaction(ctx, func(tx *coordinatordb.Tx) error {
+//		if _, err := tx.Exec(ctx, "INSERT INTO events VALUES (?, ?)",
+//			coordinatordb.WithArgs(1, "purchase"),
+//		); err != nil {
+//			return err
+//		}
+//		return tx.WithSavepoint("audit", func(tx *coordinatordb.Tx) error {
+//			_, err := tx.Exec(ctx, "INSERT INTO audit_log VALUES (?)", coordinatordb.WithArgs(1))
+//			return err
+//		})
+//	}, coordinatordb.WithTxRetries(3))
 type Tx struct {
 	session     *Session
 	ownsSession bool
@@ -116,7 +130,7 @@ func runTxWithRetries(
 	var err error
 	for attempt := 0; attempt <= cfg.maxRetries; attempt++ {
 		if attempt > 0 {
-			if sleepErr := sleepBackoff(ctx, policy, attempt); sleepErr != nil {
+			if sleepErr := sleepBackoffForError(ctx, policy, attempt, err); sleepErr != nil {
 				return sleepErr
 			}
 		}
@@ -404,7 +418,13 @@ func (tx *Tx) mergeRequestOpts(opts []RequestOption, forcePOST bool) []RequestOp
 // database, setting, savepoint, or prepared statement name) with double quotes.
 //
 // CoordinatorDB's lexer interprets backslash escapes inside "..." identifiers,
-// so both '\' and '"' are escaped to prevent identifier breakout and SQL injection.
+// so both '\' and '"' are escaped to prevent identifier breakout and SQL
+// injection. For dot-qualified identifiers and composable queries, see
+// [SQLIdent].
+//
+// Example:
+//
+//	coordinatordb.QuoteIdentifier(`my "weird"\col`) // -> `"my ""weird""\\col"`
 func QuoteIdentifier(name string) string {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {

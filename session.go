@@ -28,14 +28,33 @@ import (
 // CoordinatorDB enforces exclusive access per session_id; Session serializes
 // operations safely. Prefer [Client.Session] for automatic cleanup, or open a
 // manual session via [Client.OpenSession] and always call [Session.Close].
+//
+// Example:
+//
+//	err := cdb.Session(ctx, func(s *coordinatordb.Session) error {
+//		if _, err := s.UseDatabase(ctx, "analytics"); err != nil {
+//			return err
+//		}
+//		if _, err := s.Set(ctx, "max_workers", 4); err != nil {
+//			return err
+//		}
+//		return s.Transaction(ctx, func(tx *coordinatordb.Tx) error {
+//			_, err := tx.Insert(ctx, "events", rows)
+//			return err
+//		})
+//	})
 type Session struct {
-	client     *Client
-	id         string
-	timeout    time.Duration
-	initialDB  string
-	readOnly   bool
-	rawStrings bool
-	headers    map[string]string
+	client      *Client
+	id          string
+	timeout     time.Duration
+	initialDB   string
+	readOnly    bool
+	rawStrings  bool
+	compression bool
+	settings    map[string]any
+	queryID     string
+	queryIDSet  bool
+	headers     map[string]string
 
 	mu            sync.Mutex
 	established   bool
@@ -78,13 +97,17 @@ func newSession(client *Client, opts ...SessionOption) (*Session, error) {
 	}
 
 	return &Session{
-		client:     client,
-		id:         id,
-		timeout:    timeout,
-		initialDB:  db,
-		readOnly:   ro,
-		rawStrings: client.cfg.rawStrings,
-		headers:    mergeHeadersCaseInsensitive(client.cfg.headers, cfg.headers),
+		client:      client,
+		id:          id,
+		timeout:     timeout,
+		initialDB:   db,
+		readOnly:    ro,
+		rawStrings:  client.cfg.rawStrings,
+		compression: client.cfg.compression,
+		settings:    cloneAnyMap(client.cfg.settings),
+		queryID:     client.cfg.queryID,
+		queryIDSet:  client.cfg.queryIDSet,
+		headers:     mergeHeadersCaseInsensitive(client.cfg.headers, cfg.headers),
 	}, nil
 }
 
@@ -117,7 +140,7 @@ func (s *Session) IsClosed() bool {
 // the HTTP response body so mid-stream HTTP 200 errors are always surfaced.
 func (s *Session) Exec(ctx context.Context, query string, opts ...RequestOption) (*ExecResult, error) {
 	started := time.Now()
-	resp, metaSQL, metaDB, metaRO, err := s.execute(ctx, query, "", opts, false, false)
+	resp, metaSQL, metaDB, metaRO, sentQID, err := s.execute(ctx, query, "", opts, false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +156,10 @@ func (s *Session) Exec(ctx context.Context, query string, opts ...RequestOption)
 	if ep == "" {
 		ep = s.client.cfg.baseURL()
 	}
+	qid := resp.QueryID
+	if qid == "" {
+		qid = sentQID
+	}
 	if copyErr != nil {
 		s.client.invokeErrorHooks(ctx, ErrorEvent{
 			Method:        method,
@@ -142,6 +169,7 @@ func (s *Session) Exec(ctx context.Context, query string, opts ...RequestOption)
 			SQL:           metaSQL,
 			ReadOnly:      metaRO,
 			SessionID:     s.id,
+			QueryID:       qid,
 			HTTPStatus:    resp.StatusCode,
 			Duration:      dur,
 			InTransaction: resp.InTransaction,
@@ -158,6 +186,7 @@ func (s *Session) Exec(ctx context.Context, query string, opts ...RequestOption)
 			SQL:           metaSQL,
 			ReadOnly:      metaRO,
 			SessionID:     s.id,
+			QueryID:       qid,
 			HTTPStatus:    resp.StatusCode,
 			Duration:      dur,
 			InTransaction: resp.InTransaction,
@@ -173,6 +202,7 @@ func (s *Session) Exec(ctx context.Context, query string, opts ...RequestOption)
 		SQL:           metaSQL,
 		ReadOnly:      metaRO,
 		SessionID:     s.id,
+		QueryID:       qid,
 		HTTPStatus:    resp.StatusCode,
 		Duration:      dur,
 		InTransaction: resp.InTransaction,
@@ -182,6 +212,7 @@ func (s *Session) Exec(ctx context.Context, query string, opts ...RequestOption)
 		Duration:      dur,
 		HTTPStatus:    resp.StatusCode,
 		InTransaction: resp.InTransaction,
+		QueryID:       qid,
 	}, nil
 }
 
@@ -198,7 +229,7 @@ func (s *Session) Query(ctx context.Context, query string, opts ...RequestOption
 	}
 
 	started := time.Now()
-	resp, metaSQL, metaDB, metaRO, err := s.execute(ctx, query, FormatTSVWithNamesAndTypes, opts, true, true)
+	resp, metaSQL, metaDB, metaRO, sentQID, err := s.execute(ctx, query, FormatTSVWithNamesAndTypes, opts, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -212,6 +243,10 @@ func (s *Session) Query(ctx context.Context, query string, opts ...RequestOption
 	if ep == "" {
 		ep = s.client.cfg.baseURL()
 	}
+	qid := resp.QueryID
+	if qid == "" {
+		qid = sentQID
+	}
 	if err != nil {
 		s.client.invokeErrorHooks(ctx, ErrorEvent{
 			Method:        method,
@@ -221,6 +256,7 @@ func (s *Session) Query(ctx context.Context, query string, opts ...RequestOption
 			SQL:           metaSQL,
 			ReadOnly:      metaRO,
 			SessionID:     s.id,
+			QueryID:       qid,
 			HTTPStatus:    resp.StatusCode,
 			Duration:      dur,
 			InTransaction: resp.InTransaction,
@@ -236,6 +272,7 @@ func (s *Session) Query(ctx context.Context, query string, opts ...RequestOption
 		SQL:           metaSQL,
 		ReadOnly:      metaRO,
 		SessionID:     s.id,
+		QueryID:       qid,
 		HTTPStatus:    resp.StatusCode,
 		Duration:      dur,
 		InTransaction: resp.InTransaction,
@@ -247,6 +284,7 @@ func (s *Session) Query(ctx context.Context, query string, opts ...RequestOption
 			Duration:      dur,
 			HTTPStatus:    resp.StatusCode,
 			InTransaction: resp.InTransaction,
+			QueryID:       qid,
 		},
 	}, nil
 }
@@ -258,7 +296,7 @@ func (s *Session) Export(ctx context.Context, query string, format Format, opts 
 		return nil, fmt.Errorf("%w: Export requires a non-empty Format", ErrInvalidConfig)
 	}
 	started := time.Now()
-	resp, metaSQL, metaDB, metaRO, err := s.executeExport(ctx, query, format, opts)
+	resp, metaSQL, metaDB, metaRO, sentQID, err := s.executeExport(ctx, query, format, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -271,6 +309,10 @@ func (s *Session) Export(ctx context.Context, query string, format Format, opts 
 	if ep == "" {
 		ep = s.client.cfg.baseURL()
 	}
+	qid := resp.QueryID
+	if qid == "" {
+		qid = sentQID
+	}
 	s.client.invokeAfterHooks(ctx, AfterResponseEvent{
 		Method:        method,
 		Endpoint:      ep,
@@ -279,6 +321,7 @@ func (s *Session) Export(ctx context.Context, query string, format Format, opts 
 		SQL:           metaSQL,
 		ReadOnly:      metaRO,
 		SessionID:     s.id,
+		QueryID:       qid,
 		HTTPStatus:    resp.StatusCode,
 		Duration:      dur,
 		InTransaction: resp.InTransaction,
@@ -292,6 +335,7 @@ func (s *Session) Export(ctx context.Context, query string, format Format, opts 
 			Duration:      dur,
 			HTTPStatus:    resp.StatusCode,
 			InTransaction: resp.InTransaction,
+			QueryID:       qid,
 		},
 	}, nil
 }
@@ -329,6 +373,14 @@ func (s *Session) rawInsert(ctx context.Context, insertSQL string, format Format
 	if err != nil {
 		return nil, err
 	}
+	settings, err := mergeAndFormatSettings(s.settings, cfg.settings)
+	if err != nil {
+		return nil, err
+	}
+	queryID, err := resolveRequestQueryID(s.queryIDSet, s.queryID, cfg.queryIDSet, cfg.queryID)
+	if err != nil {
+		return nil, err
+	}
 
 	timeout := cfg.timeout
 	noDefaultTimeout := false
@@ -344,7 +396,9 @@ func (s *Session) rawInsert(ctx context.Context, insertSQL string, format Format
 		Database:         cfg.database,
 		Query:            prefix,
 		Params:           params,
+		Settings:         settings,
 		Headers:          cfg.headers,
+		QueryID:          queryID,
 		Body:             src,
 		Timeout:          timeout,
 		NoDefaultTimeout: noDefaultTimeout,
@@ -356,6 +410,7 @@ func (s *Session) rawInsert(ctx context.Context, insertSQL string, format Format
 	ep := s.client.cfg.baseURL()
 	status := http.StatusOK
 	var inTx *bool
+	qid := queryID
 	if resp != nil {
 		if resp.Endpoint != "" {
 			ep = resp.Endpoint
@@ -364,6 +419,9 @@ func (s *Session) rawInsert(ctx context.Context, insertSQL string, format Format
 			status = resp.StatusCode
 		}
 		inTx = resp.InTransaction
+		if resp.QueryID != "" {
+			qid = resp.QueryID
+		}
 	}
 	return &InsertResult{
 		RowsSent:      0,
@@ -372,6 +430,7 @@ func (s *Session) rawInsert(ctx context.Context, insertSQL string, format Format
 		Duration:      dur,
 		HTTPStatus:    status,
 		InTransaction: inTx,
+		QueryID:       qid,
 	}, nil
 }
 
@@ -529,12 +588,12 @@ func (s *Session) Close(ctx context.Context) error {
 	return s.client.root.transport.CloseSession(ctx, s.id)
 }
 
-func (s *Session) execute(ctx context.Context, query string, defaultFormat Format, opts []RequestOption, useFormat bool, trackStream bool) (*ExecuteResponse, string, string, bool, error) {
+func (s *Session) execute(ctx context.Context, query string, defaultFormat Format, opts []RequestOption, useFormat bool, trackStream bool) (*ExecuteResponse, string, string, bool, string, error) {
 	qCfg := applyRequestOptions(opts)
 
 	boundSQL, err := bindPositional(query, qCfg.args)
 	if err != nil {
-		return nil, "", "", false, err
+		return nil, "", "", false, "", err
 	}
 
 	preparedSQL := boundSQL
@@ -546,24 +605,40 @@ func (s *Session) execute(ctx context.Context, query string, defaultFormat Forma
 
 	params, err := formatParamsMap(qCfg.params)
 	if err != nil {
-		return nil, "", "", false, err
+		return nil, "", "", false, "", err
+	}
+	settings, err := mergeAndFormatSettings(s.settings, qCfg.settings)
+	if err != nil {
+		return nil, "", "", false, "", err
+	}
+	queryID, err := resolveRequestQueryID(s.queryIDSet, s.queryID, qCfg.queryIDSet, qCfg.queryID)
+	if err != nil {
+		return nil, "", "", false, "", err
 	}
 
-	return s.sendExecute(ctx, preparedSQL, qCfg.database, params, qCfg.headers, qCfg.readOnly, qCfg.timeout, trackStream)
+	return s.sendExecute(ctx, preparedSQL, qCfg.database, params, settings, qCfg.headers, queryID, qCfg.readOnly, qCfg.timeout, trackStream)
 }
 
-func (s *Session) executeExport(ctx context.Context, query string, format Format, opts []RequestOption) (*ExecuteResponse, string, string, bool, error) {
+func (s *Session) executeExport(ctx context.Context, query string, format Format, opts []RequestOption) (*ExecuteResponse, string, string, bool, string, error) {
 	qCfg := applyRequestOptions(opts)
 	boundSQL, err := bindPositional(query, qCfg.args)
 	if err != nil {
-		return nil, "", "", false, err
+		return nil, "", "", false, "", err
 	}
 	preparedSQL := prepareForFormat(boundSQL, format)
 	params, err := formatParamsMap(qCfg.params)
 	if err != nil {
-		return nil, "", "", false, err
+		return nil, "", "", false, "", err
 	}
-	return s.sendExecute(ctx, preparedSQL, qCfg.database, params, qCfg.headers, qCfg.readOnly, qCfg.timeout, true)
+	settings, err := mergeAndFormatSettings(s.settings, qCfg.settings)
+	if err != nil {
+		return nil, "", "", false, "", err
+	}
+	queryID, err := resolveRequestQueryID(s.queryIDSet, s.queryID, qCfg.queryIDSet, qCfg.queryID)
+	if err != nil {
+		return nil, "", "", false, "", err
+	}
+	return s.sendExecute(ctx, preparedSQL, qCfg.database, params, settings, qCfg.headers, queryID, qCfg.readOnly, qCfg.timeout, true)
 }
 
 func (s *Session) sendExecute(
@@ -571,19 +646,21 @@ func (s *Session) sendExecute(
 	sqlText string,
 	dbOverride string,
 	params map[string]string,
+	settings map[string]string,
 	reqHeaders map[string]string,
+	queryID string,
 	readOnlyOverride *bool,
 	timeout time.Duration,
 	trackStream bool,
-) (*ExecuteResponse, string, string, bool, error) {
+) (*ExecuteResponse, string, string, bool, string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.closed || s.client.IsClosed() {
-		return nil, "", "", false, ErrClosed
+		return nil, "", "", false, "", ErrClosed
 	}
 	if s.activeStream {
-		return nil, "", "", false, ErrSessionBusy
+		return nil, "", "", false, "", ErrSessionBusy
 	}
 
 	sessionCheck := s.established
@@ -609,10 +686,13 @@ func (s *Session) sendExecute(
 
 	mergedHeaders := mergeHeadersCaseInsensitive(s.headers, reqHeaders)
 	req := &ExecuteRequest{
-		Database: db,
-		SQL:      sqlText,
-		Params:   params,
-		Headers:  mergedHeaders,
+		Database:    db,
+		SQL:         sqlText,
+		Params:      params,
+		Settings:    settings,
+		Headers:     mergedHeaders,
+		QueryID:     queryID,
+		Compression: s.compression,
 		Session: &SessionOptions{
 			ID:      s.id,
 			Timeout: s.timeout,
@@ -637,6 +717,7 @@ func (s *Session) sendExecute(
 		SQL:       sqlText,
 		ReadOnly:  useGet,
 		SessionID: s.id,
+		QueryID:   queryID,
 		Headers:   mergedHeaders,
 	})
 
@@ -655,10 +736,11 @@ func (s *Session) sendExecute(
 			SQL:       sqlText,
 			ReadOnly:  useGet,
 			SessionID: s.id,
+			QueryID:   queryID,
 			Duration:  time.Since(started),
 			Err:       err,
 		})
-		return nil, sqlText, db, useGet, err
+		return nil, sqlText, db, useGet, queryID, err
 	}
 
 	s.established = true
@@ -674,7 +756,7 @@ func (s *Session) sendExecute(
 		s.activeCloser = guard
 		resp.Body = guard
 	}
-	return resp, sqlText, db, useGet, nil
+	return resp, sqlText, db, useGet, queryID, nil
 }
 
 func (s *Session) releaseStream(guard io.Closer) {

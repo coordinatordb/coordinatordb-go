@@ -23,9 +23,11 @@ type clientRoot struct {
 // [NewClient] and reuse it across goroutines. Derive zero-overhead scoped
 // clones with [Client.WithDatabase], [Client.WithReadOnly],
 // [Client.WithTimeout], [Client.WithHeaders], [Client.WithHeader],
-// [Client.WithHook], and [Client.WithRawStrings] — clones share the same
-// underlying HTTP connection pool and cluster failover state, and closing a
-// scoped clone never tears down the root transport.
+// [Client.WithSetting], [Client.WithSettings], [Client.WithCompression],
+// [Client.WithQueryID], [Client.WithHook], and [Client.WithRawStrings] — clones
+// share the same underlying HTTP connection pool and health-aware cluster
+// failover state, and closing a scoped clone never tears down the root
+// transport.
 //
 // Client implements the unified 5-method [Executor] interface ([Client.Query],
 // [Client.Exec], [Client.Insert], [Client.Batch], [Client.Export]) identically
@@ -114,11 +116,14 @@ func (c *Client) IsClosed() bool {
 
 // Close closes this client handle.
 //
-// Closing a scoped clone created via WithDatabase/WithReadOnly/WithTimeout/
-// WithHeaders/WithHeader/WithHook/WithRawStrings marks only that clone closed
-// and MUST NOT close the shared underlying transport pool still in use by the
-// root client or sibling clones. Closing the root client releases the
-// underlying transport pool. Safe to call multiple times.
+// Closing a scoped clone created via [Client.WithDatabase],
+// [Client.WithReadOnly], [Client.WithTimeout], [Client.WithHeaders],
+// [Client.WithHeader], [Client.WithSetting], [Client.WithSettings],
+// [Client.WithCompression], [Client.WithQueryID], [Client.WithHook], or
+// [Client.WithRawStrings] marks only that clone closed and MUST NOT close the
+// shared underlying transport pool still in use by the root client or sibling
+// clones. Closing the root client releases the underlying transport pool. Safe
+// to call multiple times.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
@@ -141,6 +146,7 @@ func (c *Client) Close() error {
 func (c *Client) cloneScope() (*Client, *normalizedConfig, *Options) {
 	cfgCopy := *c.cfg
 	cfgCopy.headers = cloneStringMap(c.cfg.headers)
+	cfgCopy.settings = cloneAnyMap(c.cfg.settings)
 	optsCopy := c.opts.Clone()
 	return &Client{
 		root:              c.root,
@@ -231,6 +237,72 @@ func (c *Client) WithRawStrings(raw ...bool) *Client {
 	}
 	cfgCopy.rawStrings = v
 	optsCopy.RawStrings = v
+	return clone
+}
+
+// WithSetting returns an immutable scoped clone with a single CoordinatorDB
+// per-query SETTING attached (emitted as &<name>=<val> on execute and insert
+// requests, never on session_close=1), sharing the same transport and
+// connection pool. Inherited by [*Session] and [*Tx] created from the clone.
+//
+// Example:
+//
+//	asyncClient := cdb.WithSetting("async_insert", true).
+//		WithSetting("wait_for_async_insert", true)
+//	defer asyncClient.Close()
+func (c *Client) WithSetting(name string, value any) *Client {
+	return c.WithSettings(map[string]any{name: value})
+}
+
+// WithSettings returns an immutable scoped clone merging CoordinatorDB
+// per-query SETTINGS without mutating the parent client's settings, sharing
+// the same transport and connection pool. Inherited by [*Session] and [*Tx]
+// created from the clone.
+func (c *Client) WithSettings(settings map[string]any) *Client {
+	clone, cfgCopy, optsCopy := c.cloneScope()
+	merged := mergeAnyMap(cfgCopy.settings, settings)
+	cfgCopy.settings = merged
+	optsCopy.Settings = cloneAnyMap(merged)
+	return clone
+}
+
+// WithCompression returns an immutable scoped clone with optional HTTP gzip
+// response compression toggled (defaults to true when called without
+// arguments), sharing the same transport and connection pool.
+//
+// When enabled, the client sends "Accept-Encoding: gzip" and transparently
+// decompresses "Content-Encoding: gzip" responses in O(1) streaming fashion
+// while seamlessly reading uncompressed responses.
+//
+// Example:
+//
+//	fast := cdb.WithCompression()
+//	defer fast.Close()
+func (c *Client) WithCompression(enabled ...bool) *Client {
+	clone, cfgCopy, optsCopy := c.cloneScope()
+	v := true
+	if len(enabled) > 0 {
+		v = enabled[0]
+	}
+	cfgCopy.compression = v
+	optsCopy.Compression = v
+	return clone
+}
+
+// WithQueryID returns an immutable scoped clone attaching an
+// X-CoordinatorDB-Query-Id correlation header to requests (validated non-empty
+// and free of CR/LF/NUL when dispatched), sharing the same transport and
+// connection pool. The resolved ID is surfaced on [ResponseMeta.QueryID] and
+// all [Hooks] events.
+//
+// Example:
+//
+//	traced := cdb.WithQueryID("job-nightly-42")
+//	defer traced.Close()
+func (c *Client) WithQueryID(id string) *Client {
+	clone, cfgCopy, _ := c.cloneScope()
+	cfgCopy.queryID = id
+	cfgCopy.queryIDSet = true
 	return clone
 }
 
@@ -330,6 +402,7 @@ func (c *Client) Exec(ctx context.Context, sqlText string, opts ...RequestOption
 		Database: req.Database,
 		SQL:      req.SQL,
 		ReadOnly: req.ReadOnly,
+		QueryID:  req.QueryID,
 		Headers:  req.Headers,
 	})
 
@@ -342,6 +415,7 @@ func (c *Client) Exec(ctx context.Context, sqlText string, opts ...RequestOption
 			Database: req.Database,
 			SQL:      req.SQL,
 			ReadOnly: req.ReadOnly,
+			QueryID:  req.QueryID,
 			Duration: time.Since(started),
 			Err:      err,
 		})
@@ -355,6 +429,10 @@ func (c *Client) Exec(ctx context.Context, sqlText string, opts ...RequestOption
 	if ep == "" {
 		ep = baseEP
 	}
+	qid := resp.QueryID
+	if qid == "" {
+		qid = req.QueryID
+	}
 	if copyErr != nil {
 		c.invokeErrorHooks(ctx, ErrorEvent{
 			Method:        method,
@@ -363,6 +441,7 @@ func (c *Client) Exec(ctx context.Context, sqlText string, opts ...RequestOption
 			Database:      req.Database,
 			SQL:           req.SQL,
 			ReadOnly:      req.ReadOnly,
+			QueryID:       qid,
 			HTTPStatus:    resp.StatusCode,
 			Duration:      dur,
 			InTransaction: resp.InTransaction,
@@ -378,6 +457,7 @@ func (c *Client) Exec(ctx context.Context, sqlText string, opts ...RequestOption
 			Database:      req.Database,
 			SQL:           req.SQL,
 			ReadOnly:      req.ReadOnly,
+			QueryID:       qid,
 			HTTPStatus:    resp.StatusCode,
 			Duration:      dur,
 			InTransaction: resp.InTransaction,
@@ -393,6 +473,7 @@ func (c *Client) Exec(ctx context.Context, sqlText string, opts ...RequestOption
 		Database:      req.Database,
 		SQL:           req.SQL,
 		ReadOnly:      req.ReadOnly,
+		QueryID:       qid,
 		HTTPStatus:    resp.StatusCode,
 		Duration:      dur,
 		InTransaction: resp.InTransaction,
@@ -402,6 +483,7 @@ func (c *Client) Exec(ctx context.Context, sqlText string, opts ...RequestOption
 		Duration:      dur,
 		HTTPStatus:    resp.StatusCode,
 		InTransaction: resp.InTransaction,
+		QueryID:       qid,
 	}, nil
 }
 
@@ -443,6 +525,7 @@ func (c *Client) Query(ctx context.Context, sqlText string, opts ...RequestOptio
 		Database: req.Database,
 		SQL:      req.SQL,
 		ReadOnly: req.ReadOnly,
+		QueryID:  req.QueryID,
 		Headers:  req.Headers,
 	})
 
@@ -455,6 +538,7 @@ func (c *Client) Query(ctx context.Context, sqlText string, opts ...RequestOptio
 			Database: req.Database,
 			SQL:      req.SQL,
 			ReadOnly: req.ReadOnly,
+			QueryID:  req.QueryID,
 			Duration: time.Since(started),
 			Err:      err,
 		})
@@ -467,6 +551,10 @@ func (c *Client) Query(ctx context.Context, sqlText string, opts ...RequestOptio
 	if ep == "" {
 		ep = baseEP
 	}
+	qid := resp.QueryID
+	if qid == "" {
+		qid = req.QueryID
+	}
 	if err != nil {
 		c.invokeErrorHooks(ctx, ErrorEvent{
 			Method:        method,
@@ -475,6 +563,7 @@ func (c *Client) Query(ctx context.Context, sqlText string, opts ...RequestOptio
 			Database:      req.Database,
 			SQL:           req.SQL,
 			ReadOnly:      req.ReadOnly,
+			QueryID:       qid,
 			HTTPStatus:    resp.StatusCode,
 			Duration:      dur,
 			InTransaction: resp.InTransaction,
@@ -490,6 +579,7 @@ func (c *Client) Query(ctx context.Context, sqlText string, opts ...RequestOptio
 		Database:      req.Database,
 		SQL:           req.SQL,
 		ReadOnly:      req.ReadOnly,
+		QueryID:       qid,
 		HTTPStatus:    resp.StatusCode,
 		Duration:      dur,
 		InTransaction: resp.InTransaction,
@@ -501,6 +591,7 @@ func (c *Client) Query(ctx context.Context, sqlText string, opts ...RequestOptio
 			Duration:      dur,
 			HTTPStatus:    resp.StatusCode,
 			InTransaction: resp.InTransaction,
+			QueryID:       qid,
 		},
 	}, nil
 }
@@ -533,6 +624,7 @@ func (c *Client) Export(ctx context.Context, sqlText string, format Format, opts
 		Database: req.Database,
 		SQL:      req.SQL,
 		ReadOnly: req.ReadOnly,
+		QueryID:  req.QueryID,
 		Headers:  req.Headers,
 	})
 
@@ -546,6 +638,7 @@ func (c *Client) Export(ctx context.Context, sqlText string, format Format, opts
 			Database: req.Database,
 			SQL:      req.SQL,
 			ReadOnly: req.ReadOnly,
+			QueryID:  req.QueryID,
 			Duration: dur,
 			Err:      err,
 		})
@@ -556,6 +649,10 @@ func (c *Client) Export(ctx context.Context, sqlText string, format Format, opts
 	if ep == "" {
 		ep = baseEP
 	}
+	qid := resp.QueryID
+	if qid == "" {
+		qid = req.QueryID
+	}
 	c.invokeAfterHooks(ctx, AfterResponseEvent{
 		Method:        method,
 		Endpoint:      ep,
@@ -563,6 +660,7 @@ func (c *Client) Export(ctx context.Context, sqlText string, format Format, opts
 		Database:      req.Database,
 		SQL:           req.SQL,
 		ReadOnly:      req.ReadOnly,
+		QueryID:       qid,
 		HTTPStatus:    resp.StatusCode,
 		Duration:      dur,
 		InTransaction: resp.InTransaction,
@@ -576,6 +674,7 @@ func (c *Client) Export(ctx context.Context, sqlText string, format Format, opts
 			Duration:      dur,
 			HTTPStatus:    resp.StatusCode,
 			InTransaction: resp.InTransaction,
+			QueryID:       qid,
 		},
 	}, nil
 }
@@ -617,6 +716,14 @@ func (c *Client) rawInsert(ctx context.Context, insertSQL string, format Format,
 	if err != nil {
 		return nil, err
 	}
+	settings, err := mergeAndFormatSettings(c.cfg.settings, cfg.settings)
+	if err != nil {
+		return nil, err
+	}
+	queryID, err := resolveRequestQueryID(c.cfg.queryIDSet, c.cfg.queryID, cfg.queryIDSet, cfg.queryID)
+	if err != nil {
+		return nil, err
+	}
 
 	db := cfg.database
 	if db == "" {
@@ -637,7 +744,9 @@ func (c *Client) rawInsert(ctx context.Context, insertSQL string, format Format,
 		Database:         db,
 		Query:            prefix,
 		Params:           params,
+		Settings:         settings,
 		Headers:          mergeHeadersCaseInsensitive(c.cfg.headers, cfg.headers),
+		QueryID:          queryID,
 		Body:             src,
 		Timeout:          timeout,
 		NoDefaultTimeout: noDefaultTimeout,
@@ -649,6 +758,7 @@ func (c *Client) rawInsert(ctx context.Context, insertSQL string, format Format,
 	ep := c.cfg.baseURL()
 	status := http.StatusOK
 	var inTx *bool
+	qid := queryID
 	if resp != nil {
 		if resp.Endpoint != "" {
 			ep = resp.Endpoint
@@ -657,6 +767,9 @@ func (c *Client) rawInsert(ctx context.Context, insertSQL string, format Format,
 			status = resp.StatusCode
 		}
 		inTx = resp.InTransaction
+		if resp.QueryID != "" {
+			qid = resp.QueryID
+		}
 	}
 	return &InsertResult{
 		RowsSent:      0,
@@ -665,6 +778,7 @@ func (c *Client) rawInsert(ctx context.Context, insertSQL string, format Format,
 		Duration:      dur,
 		HTTPStatus:    status,
 		InTransaction: inTx,
+		QueryID:       qid,
 	}, nil
 }
 
@@ -683,6 +797,7 @@ func (c *Client) dispatchInsert(ctx context.Context, req *InsertRequest) (*Inser
 		SQL:       req.Query,
 		ReadOnly:  false,
 		SessionID: sessionID,
+		QueryID:   req.QueryID,
 		Headers:   req.Headers,
 	})
 
@@ -697,6 +812,7 @@ func (c *Client) dispatchInsert(ctx context.Context, req *InsertRequest) (*Inser
 			SQL:       req.Query,
 			ReadOnly:  false,
 			SessionID: sessionID,
+			QueryID:   req.QueryID,
 			Duration:  dur,
 			Err:       err,
 		})
@@ -706,6 +822,7 @@ func (c *Client) dispatchInsert(ctx context.Context, req *InsertRequest) (*Inser
 	ep := baseEP
 	status := http.StatusOK
 	var inTx *bool
+	qid := req.QueryID
 	if resp != nil {
 		if resp.Endpoint != "" {
 			ep = resp.Endpoint
@@ -714,6 +831,9 @@ func (c *Client) dispatchInsert(ctx context.Context, req *InsertRequest) (*Inser
 			status = resp.StatusCode
 		}
 		inTx = resp.InTransaction
+		if resp.QueryID != "" {
+			qid = resp.QueryID
+		}
 	}
 	c.invokeAfterHooks(ctx, AfterResponseEvent{
 		Method:        http.MethodPost,
@@ -723,6 +843,7 @@ func (c *Client) dispatchInsert(ctx context.Context, req *InsertRequest) (*Inser
 		SQL:           req.Query,
 		ReadOnly:      false,
 		SessionID:     sessionID,
+		QueryID:       qid,
 		HTTPStatus:    status,
 		Duration:      dur,
 		InTransaction: inTx,
@@ -863,6 +984,14 @@ func (c *Client) buildExecRequest(query string, fixedFormat Format, opts []Reque
 	if err != nil {
 		return nil, err
 	}
+	settings, err := mergeAndFormatSettings(c.cfg.settings, qCfg.settings)
+	if err != nil {
+		return nil, err
+	}
+	queryID, err := resolveRequestQueryID(c.cfg.queryIDSet, c.cfg.queryID, qCfg.queryIDSet, qCfg.queryID)
+	if err != nil {
+		return nil, err
+	}
 
 	db := qCfg.database
 	if db == "" {
@@ -887,7 +1016,10 @@ func (c *Client) buildExecRequest(query string, fixedFormat Format, opts []Reque
 		Database:         db,
 		SQL:              preparedSQL,
 		Params:           params,
+		Settings:         settings,
 		Headers:          mergeHeadersCaseInsensitive(c.cfg.headers, qCfg.headers),
+		QueryID:          queryID,
+		Compression:      c.cfg.compression,
 		ReadOnly:         readOnly,
 		Timeout:          timeout,
 		NoDefaultTimeout: noDefaultTimeout,

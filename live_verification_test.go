@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -770,5 +771,371 @@ func TestLive_Scenario5_TxRetriesOnRealMVCCConflict(t *testing.T) {
 	finalBal, err := queryOneHelper[int64](ctx, client, fmt.Sprintf("SELECT balance FROM %s WHERE id = 1", tbl), coordinatordb.WithReadOnly())
 	if err != nil || finalBal != 250 {
 		t.Fatalf("expected final balance=250 (200 + 50 after retry), got %d (err=%v)", finalBal, err)
+	}
+}
+
+func TestLive_Scenario6_SettingsCompressionQueryIDAndGenericHelpers(t *testing.T) {
+	srv := getLiveServer(t)
+	ctx := context.Background()
+
+	var hookMu sync.Mutex
+	var seenBeforeQIDs, seenAfterQIDs []string
+
+	client, err := coordinatordb.NewClient(&coordinatordb.Options{
+		Addr:        srv.httpURL,
+		Compression: true,
+		Hooks: []coordinatordb.Hooks{{
+			OnBeforeRequest: func(_ context.Context, ev coordinatordb.BeforeRequestEvent) {
+				if ev.QueryID != "" {
+					hookMu.Lock()
+					seenBeforeQIDs = append(seenBeforeQIDs, ev.QueryID)
+					hookMu.Unlock()
+				}
+			},
+			OnAfterResponse: func(_ context.Context, ev coordinatordb.AfterResponseEvent) {
+				if ev.QueryID != "" {
+					hookMu.Lock()
+					seenAfterQIDs = append(seenAfterQIDs, ev.QueryID)
+					hookMu.Unlock()
+				}
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer client.Close()
+
+	tbl := uniqueTable("go_v2_features")
+	defer func() { _, _ = client.Exec(ctx, "DROP TABLE IF EXISTS "+tbl) }()
+
+	// 1. Exec with WithQueryID + Options.Compression=true against uncompressed CoordinatorDB server.
+	execRes, err := client.Exec(ctx,
+		fmt.Sprintf("CREATE TABLE %s (id UInt64, tag String, score Float64) ORDER BY id", tbl),
+		coordinatordb.WithQueryID("live-ddl-1"),
+	)
+	if err != nil {
+		t.Fatalf("CREATE TABLE failed: %v", err)
+	}
+	if execRes.QueryID != "live-ddl-1" || execRes.Meta().QueryID != "live-ddl-1" {
+		t.Fatalf("unexpected ExecResult QueryID: %q", execRes.QueryID)
+	}
+
+	// 2. Scoped WithSetting (async_insert + wait_for_async_insert) + WithQueryID + WithCompression.
+	asyncClient := client.
+		WithSetting("async_insert", true).
+		WithSettings(map[string]any{
+			"wait_for_async_insert":        true,
+			"async_insert_busy_timeout_ms": 50,
+		}).
+		WithCompression().
+		WithQueryID("live-async-2")
+	defer asyncClient.Close()
+
+	type Metric struct {
+		ID    uint64  `cdb:"id"`
+		Tag   string  `cdb:"tag"`
+		Score float64 `cdb:"score"`
+	}
+
+	insRes, err := asyncClient.Insert(ctx, tbl, []Metric{
+		{ID: 1, Tag: "alpha", Score: 10.5},
+		{ID: 2, Tag: "beta", Score: 20.25},
+	})
+	if err != nil {
+		t.Fatalf("async Insert failed: %v", err)
+	}
+	if insRes.RowsSent != 2 || insRes.QueryID != "live-async-2" {
+		t.Fatalf("unexpected InsertResult: %+v", insRes)
+	}
+
+	// Per-request Batch settings + QueryID override.
+	batch, err := client.Batch(ctx, tbl,
+		coordinatordb.WithBatchColumns("id", "tag", "score"),
+		coordinatordb.WithBatchSetting("async_insert", true),
+		coordinatordb.WithBatchSetting("wait_for_async_insert", true),
+		coordinatordb.WithBatchQueryID("live-batch-3"),
+	)
+	if err != nil {
+		t.Fatalf("Batch failed: %v", err)
+	}
+	defer batch.Abort()
+	if err := batch.Append(uint64(3), "gamma", 30.75); err != nil {
+		t.Fatalf("batch.Append failed: %v", err)
+	}
+	bRes, err := batch.Send()
+	if err != nil {
+		t.Fatalf("batch.Send failed: %v", err)
+	}
+	if bRes.RowsSent != 1 || bRes.QueryID != "live-batch-3" {
+		t.Fatalf("unexpected Batch InsertResult: %+v", bRes)
+	}
+
+	// 3. Direct generic one-liners (QueryAll, QueryOne, QueryFirst, QueryScalar, QueryColumn) on Client.
+	all, err := coordinatordb.QueryAll[Metric](ctx, asyncClient,
+		fmt.Sprintf("SELECT id, tag, score FROM %s ORDER BY id", tbl),
+		coordinatordb.WithReadOnly(),
+		coordinatordb.WithQueryID("live-query-4"),
+	)
+	if err != nil {
+		t.Fatalf("QueryAll failed: %v", err)
+	}
+	if len(all) != 3 || all[0] != (Metric{1, "alpha", 10.5}) || all[2] != (Metric{3, "gamma", 30.75}) {
+		t.Fatalf("unexpected QueryAll rows: %+v", all)
+	}
+
+	one, err := coordinatordb.QueryOne[Metric](ctx, client,
+		fmt.Sprintf("SELECT id, tag, score FROM %s WHERE id = ?", tbl),
+		coordinatordb.WithArgs(2),
+		coordinatordb.WithReadOnly(),
+	)
+	if err != nil || one != (Metric{2, "beta", 20.25}) {
+		t.Fatalf("QueryOne mismatch: %+v err=%v", one, err)
+	}
+
+	first, ok, err := coordinatordb.QueryFirst[Metric](ctx, client,
+		fmt.Sprintf("SELECT id, tag, score FROM %s ORDER BY id", tbl),
+		coordinatordb.WithReadOnly(),
+	)
+	if err != nil || !ok || first.ID != 1 {
+		t.Fatalf("QueryFirst mismatch: %+v ok=%v err=%v", first, ok, err)
+	}
+
+	_, ok, err = coordinatordb.QueryFirst[Metric](ctx, client,
+		fmt.Sprintf("SELECT id, tag, score FROM %s WHERE id = 9999", tbl),
+		coordinatordb.WithReadOnly(),
+	)
+	if err != nil || ok {
+		t.Fatalf("QueryFirst(empty) mismatch: ok=%v err=%v", ok, err)
+	}
+
+	cnt, err := coordinatordb.QueryScalar[uint64](ctx, client,
+		fmt.Sprintf("SELECT count() FROM %s", tbl),
+		coordinatordb.WithReadOnly(),
+	)
+	if err != nil || cnt != 3 {
+		t.Fatalf("QueryScalar mismatch: cnt=%d err=%v", cnt, err)
+	}
+
+	tags, err := coordinatordb.QueryColumn[string](ctx, client,
+		fmt.Sprintf("SELECT id, tag FROM %s ORDER BY id", tbl),
+		"tag",
+		coordinatordb.WithReadOnly(),
+	)
+	if err != nil || len(tags) != 3 || tags[0] != "alpha" || tags[1] != "beta" || tags[2] != "gamma" {
+		t.Fatalf("QueryColumn mismatch: %v err=%v", tags, err)
+	}
+
+	// 4. Scoped client with settings inherited into Session & Tx, verifying session_close=1 succeeds cleanly!
+	err = asyncClient.Session(ctx, func(s *coordinatordb.Session) error {
+		sessCnt, err := coordinatordb.QueryScalar[uint64](ctx, s, fmt.Sprintf("SELECT count() FROM %s", tbl))
+		if err != nil || sessCnt != 3 {
+			return fmt.Errorf("session QueryScalar: cnt=%d err=%w", sessCnt, err)
+		}
+		return s.Transaction(ctx, func(tx *coordinatordb.Tx) error {
+			if _, err := tx.Exec(ctx, fmt.Sprintf("INSERT INTO %s VALUES (?, ?, ?)", tbl),
+				coordinatordb.WithArgs(uint64(4), "delta", 40.0),
+			); err != nil {
+				return err
+			}
+			txRows, err := coordinatordb.QueryAll[Metric](ctx, tx, fmt.Sprintf("SELECT id, tag, score FROM %s ORDER BY id", tbl))
+			if err != nil || len(txRows) != 4 || txRows[3].Tag != "delta" {
+				return fmt.Errorf("tx QueryAll: %+v err=%w", txRows, err)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		t.Fatalf("Session/Tx with settings & compression failed: %v", err)
+	}
+
+	// 5. Verify QueryID was observed by hooks.
+	hookMu.Lock()
+	defer hookMu.Unlock()
+	if len(seenBeforeQIDs) < 4 || len(seenAfterQIDs) < 4 {
+		t.Fatalf("expected >=4 hook events with QueryID, got before=%v after=%v", seenBeforeQIDs, seenAfterQIDs)
+	}
+}
+
+func TestLive_Scenario8_SQLBuilderAndSafeFragments(t *testing.T) {
+	srv := getLiveServer(t)
+	ctx := context.Background()
+
+	client, err := coordinatordb.NewClient(&coordinatordb.Options{Addr: srv.httpURL})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer client.Close()
+
+	// 1. Dynamic table and column names with spaces and quotes via SQLIdent.
+	rawTable := uniqueTable("go sql") + ` "quoted"`
+	rawColID := "row id"
+	rawColLabel := `user "label"`
+	rawColScore := "score val"
+
+	tblIdent, err := coordinatordb.SQLIdent(rawTable)
+	if err != nil {
+		t.Fatalf("SQLIdent(table) failed: %v", err)
+	}
+	idCol, err := coordinatordb.SQLIdent(rawColID)
+	if err != nil {
+		t.Fatalf("SQLIdent(idCol) failed: %v", err)
+	}
+	labelCol, err := coordinatordb.SQLIdent(rawColLabel)
+	if err != nil {
+		t.Fatalf("SQLIdent(labelCol) failed: %v", err)
+	}
+	scoreCol, err := coordinatordb.SQLIdent(rawColScore)
+	if err != nil {
+		t.Fatalf("SQLIdent(scoreCol) failed: %v", err)
+	}
+
+	dropSQL, err := coordinatordb.SQL("DROP TABLE IF EXISTS ?", tblIdent)
+	if err != nil {
+		t.Fatalf("build DROP SQL failed: %v", err)
+	}
+	defer func() { _, _ = client.Exec(ctx, dropSQL.SQL()) }()
+
+	createSQL, err := coordinatordb.SQL(
+		"CREATE TABLE ? (? UInt64, ? String, ? Decimal(12, 2)) ORDER BY ?",
+		tblIdent, idCol, labelCol, scoreCol, idCol,
+	)
+	if err != nil {
+		t.Fatalf("build CREATE SQL failed: %v", err)
+	}
+	if _, err := client.Exec(ctx, createSQL.SQL()); err != nil {
+		t.Fatalf("CREATE TABLE with quoted idents failed: %v\nSQL: %s", err, createSQL.SQL())
+	}
+
+	// 2. Injection payloads round-tripped safely as literal values via SQL / SQLBuilder.
+	inj1 := `'; DROP TABLE ` + tblIdent.SQL() + `; --`
+	inj2 := `O'Reilly \' OR 1=1 --`
+	inj3 := "line1\nline2\t\"quoted\"\\end"
+
+	for _, row := range []struct {
+		id    uint64
+		label string
+		score coordinatordb.Decimal
+	}{
+		{1, inj1, coordinatordb.MustDecimal("10.50")},
+		{2, inj2, coordinatordb.MustDecimal("25.75")},
+		{3, inj3, coordinatordb.MustDecimal("40.00")},
+	} {
+		insSQL, err := coordinatordb.SQL(
+			"INSERT INTO ? (?, ?, ?) VALUES (?, ?, ?)",
+			tblIdent, idCol, labelCol, scoreCol,
+			row.id, row.label, row.score,
+		)
+		if err != nil {
+			t.Fatalf("build INSERT SQL failed: %v", err)
+		}
+		if _, err := client.Exec(ctx, insSQL.SQL()); err != nil {
+			t.Fatalf("INSERT row %d failed: %v\nSQL: %s", row.id, err, insSQL.SQL())
+		}
+	}
+
+	type Item struct {
+		ID    uint64                `cdb:"id"`
+		Label string                `cdb:"label"`
+		Score coordinatordb.Decimal `cdb:"score"`
+	}
+
+	// 3. SQLWhere empty returns all rows via SQLBuilder + QueryAll[T].
+	allSQL, err := coordinatordb.NewSQLBuilder().
+		Write("SELECT ? AS id, ? AS label, ? AS score FROM ", idCol, labelCol, scoreCol).
+		WriteIdent(rawTable).
+		WriteWhere(coordinatordb.SQLEmpty()).
+		Write(" ORDER BY ?", idCol).
+		SQL()
+	if err != nil {
+		t.Fatalf("build allSQL failed: %v", err)
+	}
+	allRows, err := coordinatordb.QueryAll[Item](ctx, client, allSQL, coordinatordb.WithReadOnly())
+	if err != nil {
+		t.Fatalf("QueryAll(allSQL) failed: %v\nSQL: %s", err, allSQL)
+	}
+	if len(allRows) != 3 || allRows[0].Label != inj1 || allRows[1].Label != inj2 || allRows[2].Label != inj3 {
+		t.Fatalf("unexpected round-trip rows: %+v", allRows)
+	}
+
+	// 4. SQLListSlice in IN (...) + populated SQLWhere with nested SQLOr + SQLAnd.
+	idList, err := coordinatordb.SQLListSlice([]uint64{1, 3})
+	if err != nil {
+		t.Fatalf("SQLListSlice failed: %v", err)
+	}
+	inCond, err := coordinatordb.SQL("? IN (?)", idCol, idList)
+	if err != nil {
+		t.Fatalf("build inCond failed: %v", err)
+	}
+	orCond1, _ := coordinatordb.SQL("? = ?", labelCol, inj1)
+	orCond2, _ := coordinatordb.SQL("? >= ?", scoreCol, coordinatordb.MustDecimal("30.00"))
+	filterSQL, err := coordinatordb.NewSQLBuilder().
+		Write("SELECT ? AS id, ? AS label, ? AS score FROM ", idCol, labelCol, scoreCol).
+		WriteIdent(rawTable).
+		WriteWhere(inCond, coordinatordb.SQLEmpty(), coordinatordb.SQLOr(orCond1, orCond2)).
+		Write(" ORDER BY ?", idCol).
+		SQL()
+	if err != nil {
+		t.Fatalf("build filterSQL failed: %v", err)
+	}
+	filtered, err := coordinatordb.QueryAll[Item](ctx, client, filterSQL, coordinatordb.WithReadOnly())
+	if err != nil {
+		t.Fatalf("QueryAll(filterSQL) failed: %v\nSQL: %s", err, filterSQL)
+	}
+	if len(filtered) != 2 || filtered[0].ID != 1 || filtered[1].ID != 3 {
+		t.Fatalf("unexpected filtered rows: %+v", filtered)
+	}
+
+	// 5. SQLBuilder inside Session and Tx (verifying read-your-own-writes + injection safety).
+	err = client.Session(ctx, func(s *coordinatordb.Session) error {
+		return s.Transaction(ctx, func(tx *coordinatordb.Tx) error {
+			txInj := `tx'; DELETE FROM ` + tblIdent.SQL() + `; --`
+			txIns, err := coordinatordb.NewSQLBuilder().
+				Write("INSERT INTO ").WriteIdent(rawTable).
+				Write(" (?, ?, ?) VALUES (", idCol, labelCol, scoreCol).
+				WriteList(uint64(4), txInj, coordinatordb.MustDecimal("99.99")).
+				WriteRaw(")").
+				SQL()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, txIns); err != nil {
+				return fmt.Errorf("tx.Exec(%s): %w", txIns, err)
+			}
+
+			matchCond, err := coordinatordb.SQL("? = ?", labelCol, txInj)
+			if err != nil {
+				return err
+			}
+			txQuery, err := coordinatordb.NewSQLBuilder().
+				Write("SELECT ? AS id, ? AS label, ? AS score FROM ", idCol, labelCol, scoreCol).
+				WriteIdent(rawTable).
+				WriteWhere(matchCond).
+				SQL()
+			if err != nil {
+				return err
+			}
+			txRows, err := coordinatordb.QueryAll[Item](ctx, tx, txQuery)
+			if err != nil {
+				return fmt.Errorf("tx QueryAll(%s): %w", txQuery, err)
+			}
+			if len(txRows) != 1 || txRows[0].ID != 4 || txRows[0].Label != txInj || txRows[0].Score.String() != "99.99" {
+				return fmt.Errorf("unexpected tx rows: %+v", txRows)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		t.Fatalf("Session/Tx SQLBuilder failed: %v", err)
+	}
+
+	// Verify final row count after commit (confirming none of the injection payloads dropped/deleted data).
+	countSQL, err := coordinatordb.SQL("SELECT count() FROM ?", tblIdent)
+	if err != nil {
+		t.Fatalf("countSQL failed: %v", err)
+	}
+	cnt, err := coordinatordb.QueryScalar[uint64](ctx, client, countSQL.SQL(), coordinatordb.WithReadOnly())
+	if err != nil || cnt != 4 {
+		t.Fatalf("final count mismatch: cnt=%d err=%v", cnt, err)
 	}
 }

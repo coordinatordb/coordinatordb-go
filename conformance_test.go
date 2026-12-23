@@ -193,6 +193,10 @@ func TestContractSpec_ConformanceVectors(t *testing.T) {
 			Value    json.RawMessage `json:"value"`
 			Expected string          `json:"expected"`
 		} `json:"http_param_encoding"`
+		RetryAfter []struct {
+			Header     string `json:"header"`
+			ExpectedMS *int64 `json:"expected_ms"`
+		} `json:"retry_after"`
 	}
 	if err := json.Unmarshal(data, &spec); err != nil {
 		t.Fatalf("unmarshal spec/conformance.json: %v", err)
@@ -409,6 +413,24 @@ func TestContractSpec_ConformanceVectors(t *testing.T) {
 		}
 		if got != tc.Expected {
 			t.Fatalf("formatHTTPParam(%s) = %q, want %q", tc.Kind, got, tc.Expected)
+		}
+	}
+
+	if len(spec.RetryAfter) == 0 {
+		t.Fatal("expected non-empty retry_after in spec/conformance.json")
+	}
+	now := time.Date(2026, time.October, 21, 7, 27, 0, 0, time.UTC)
+	for _, tc := range spec.RetryAfter {
+		got, ok := ParseRetryAfter(tc.Header, now)
+		if tc.ExpectedMS == nil {
+			if ok {
+				t.Fatalf("ParseRetryAfter(%q) = (%v, true), want (_, false)", tc.Header, got)
+			}
+			continue
+		}
+		want := time.Duration(*tc.ExpectedMS) * time.Millisecond
+		if !ok || got != want {
+			t.Fatalf("ParseRetryAfter(%q) = (%v, %v), want (%v, true)", tc.Header, got, ok, want)
 		}
 	}
 

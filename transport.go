@@ -75,8 +75,18 @@ type ExecuteRequest struct {
 	// Params holds named bind parameters formatted for CoordinatorDB (param_<name>).
 	Params map[string]string
 
+	// Settings holds per-query CoordinatorDB SETTINGS formatted as URL query
+	// parameters (&<name>=<val>). Never emitted on session_close=1.
+	Settings map[string]string
+
 	// Headers holds optional extra HTTP headers for this request (e.g. proxy auth, traceparent).
 	Headers map[string]string
+
+	// QueryID is an optional correlation ID transmitted via X-CoordinatorDB-Query-Id.
+	QueryID string
+
+	// Compression enables Accept-Encoding: gzip and streaming gzip response decompression.
+	Compression bool
 
 	// Session optionally binds this request to a stateful HTTP session.
 	Session *SessionOptions
@@ -109,6 +119,10 @@ type ExecuteResponse struct {
 	// InTransaction reports the server's X-CoordinatorDB-In-Transaction header
 	// value on stateful HTTP session responses (nil for stateless requests).
 	InTransaction *bool
+
+	// QueryID is the resolved correlation ID (server-echoed X-CoordinatorDB-Query-Id
+	// if present, otherwise the sent QueryID).
+	QueryID string
 }
 
 // InsertRequest describes a streaming INSERT sent over a [Transport].
@@ -122,8 +136,15 @@ type InsertRequest struct {
 	// Params holds optional named bind parameters.
 	Params map[string]string
 
+	// Settings holds per-query CoordinatorDB SETTINGS formatted as URL query
+	// parameters (&<name>=<val>, e.g. async_insert=1).
+	Settings map[string]string
+
 	// Headers holds optional extra HTTP headers for this request.
 	Headers map[string]string
+
+	// QueryID is an optional correlation ID transmitted via X-CoordinatorDB-Query-Id.
+	QueryID string
 
 	// Session optionally binds this insert to a stateful HTTP session.
 	Session *SessionOptions
@@ -150,4 +171,8 @@ type InsertResponse struct {
 	// InTransaction reports the server's X-CoordinatorDB-In-Transaction header
 	// value on stateful HTTP session responses (nil for stateless requests).
 	InTransaction *bool
+
+	// QueryID is the resolved correlation ID (server-echoed X-CoordinatorDB-Query-Id
+	// if present, otherwise the sent QueryID).
+	QueryID string
 }

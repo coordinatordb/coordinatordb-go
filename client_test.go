@@ -1336,12 +1336,16 @@ func TestVariant3APISurface(t *testing.T) {
 		"Transaction",
 		"Transport",
 		"Version",
+		"WithCompression",
 		"WithDatabase",
 		"WithHeader",
 		"WithHeaders",
 		"WithHook",
+		"WithQueryID",
 		"WithRawStrings",
 		"WithReadOnly",
+		"WithSetting",
+		"WithSettings",
 		"WithTimeout",
 	}
 	gotClient := exportedMethods(reflect.TypeOf((*Client)(nil)))
